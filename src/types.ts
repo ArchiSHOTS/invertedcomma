@@ -86,6 +86,9 @@ export interface CustomCollection {
   name: string;
   description?: string;
   quoteIds: string[];
+  isPublic?: boolean;
+  userId?: string;
+  createdAt?: string;
 }
 
 // ── User ─────────────────────────────────────────────────────────────────────
@@ -104,6 +107,7 @@ export interface User {
   isSubscribed: boolean;    // newsletter
   emailVerified?: boolean;  // email address confirmed via verification link
   interests: string[];      // topic tags for personalised newsletter
+  bookmarksPublic?: boolean; // show bookmarks on the public profile — default false
 }
 
 // ── Auth API payloads ─────────────────────────────────────────────────────────

@@ -1,15 +1,18 @@
 import React, { useState, useEffect, useCallback } from "react";
 import { Link, useNavigate } from "react-router-dom";
 import {
-  Bookmark, Settings, LogOut, Bell, BellOff,
+  Bookmark, Settings, Bell, BellOff,
   Save, X, Check, BookOpen,
   Clock, Tag, Eye, EyeOff, AlertCircle, ExternalLink,
   Sparkles, Trash2, FolderHeart, Plus, FolderOpen, Folder,
+  Send, CheckCircle2, XCircle, Heart, ChevronUp, ChevronDown, Search,
 } from "lucide-react";
 import { useUser } from "../context/UserContext";
-import { Quote } from "../types";
+import { Quote, CustomCollection } from "../types";
 import SiteHeader from "../components/SiteHeader";
 import SiteFooter from "../components/SiteFooter";
+import { useTurnstile } from "../components/TurnstileWidget";
+import { useCollections } from "../hooks/useCollections";
 
 const BRAND = "#3D5A3E";
 
@@ -28,21 +31,7 @@ function authHeaders() {
   return { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` };
 }
 
-type Tab = "bookmarks" | "collections" | "submissions" | "interests" | "settings";
-
-interface Collection {
-  id: string;
-  name: string;
-  description?: string;
-  quoteIds: string[];
-}
-
-function loadCollections(): Collection[] {
-  try { return JSON.parse(localStorage.getItem("ic_collections_v2") || "[]"); } catch { return []; }
-}
-function saveCollections(cols: Collection[]) {
-  localStorage.setItem("ic_collections_v2", JSON.stringify(cols));
-}
+type Tab = "bookmarks" | "favorites" | "collections" | "submissions" | "interests" | "settings";
 
 // ── Bookmark card ─────────────────────────────────────────────────────────────
 function BookmarkCard({
@@ -50,7 +39,7 @@ function BookmarkCard({
 }: {
   quote: Quote;
   onRemove: (id: string) => void;
-  collections: Collection[];
+  collections: CustomCollection[];
   onToggleCollection: (colId: string, quoteId: string) => void;
 }) {
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -184,6 +173,29 @@ function BookmarkCard({
   );
 }
 
+// ── Submission status badge ─────────────────────────────────────────────────
+function SubmissionStatusBadge({ status }: { status?: string }) {
+  if (status === "published") {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider bg-green-50 text-green-600 px-2 py-0.5 rounded-full flex-shrink-0">
+        <CheckCircle2 className="w-2.5 h-2.5" /> Published
+      </span>
+    );
+  }
+  if (status === "rejected") {
+    return (
+      <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider bg-red-50 text-red-500 px-2 py-0.5 rounded-full flex-shrink-0">
+        <XCircle className="w-2.5 h-2.5" /> Not accepted
+      </span>
+    );
+  }
+  return (
+    <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider bg-amber-50 text-amber-600 px-2 py-0.5 rounded-full flex-shrink-0">
+      <Clock className="w-2.5 h-2.5" /> Pending review
+    </span>
+  );
+}
+
 // ── Main page ─────────────────────────────────────────────────────────────────
 export default function MePage() {
   const { user, isLoggedIn, isLoading, logout, updateUser } = useUser();
@@ -204,7 +216,7 @@ export default function MePage() {
     if (!user?.handle) return;
     setBookmarksLoading(true);
     try {
-      const r = await fetch(`/api/user/${user.handle}/quotes`);
+      const r = await fetch(`/api/user/${user.handle}/quotes`, { headers: authHeaders() });
       if (r.ok) {
         const d = await r.json();
         setBookmarks((d.quotes || []) as Quote[]);
@@ -214,41 +226,219 @@ export default function MePage() {
 
   useEffect(() => { if (tab === "bookmarks" || tab === "collections") loadBookmarks(); }, [tab, loadBookmarks]);
 
+  // ── Favourites ─────────────────────────────────────────────────────────────
+  const [favorites, setFavorites] = useState<Quote[]>([]);
+  const [favoritesLoading, setFavoritesLoading] = useState(false);
+  const [favError, setFavError] = useState("");
+  const [favNote, setFavNote] = useState("");
+  const [favAdding, setFavAdding] = useState(false);
+  const [favMode, setFavMode] = useState<"search" | "manual">("search");
+
+  const [favSearch, setFavSearch] = useState("");
+  const [favSearchResults, setFavSearchResults] = useState<Quote[]>([]);
+  const [favSearching, setFavSearching] = useState(false);
+
+  const [favText, setFavText] = useState("");
+  const [favAuthor, setFavAuthor] = useState("");
+  const [favSource, setFavSource] = useState("");
+  const [favYear, setFavYear] = useState("");
+
+  const loadFavorites = useCallback(async () => {
+    if (!user?.handle) return;
+    setFavoritesLoading(true);
+    try {
+      const r = await fetch(`/api/user/${user.handle}/favorites`);
+      if (r.ok) {
+        const d = await r.json();
+        setFavorites((d.favorites || []) as Quote[]);
+      }
+    } finally { setFavoritesLoading(false); }
+  }, [user?.handle]);
+
+  useEffect(() => { if (tab === "favorites") loadFavorites(); }, [tab, loadFavorites]);
+
+  useEffect(() => {
+    if (favMode !== "search" || favSearch.trim().length < 2) { setFavSearchResults([]); return; }
+    const t = setTimeout(async () => {
+      setFavSearching(true);
+      try {
+        const r = await fetch(`/api/quotes?search=${encodeURIComponent(favSearch.trim())}&limit=6`);
+        if (r.ok) { const d = await r.json(); setFavSearchResults(d.quotes || []); }
+      } finally { setFavSearching(false); }
+    }, 300);
+    return () => clearTimeout(t);
+  }, [favSearch, favMode]);
+
+  const addFavoriteById = async (quoteId: string) => {
+    setFavError(""); setFavNote("");
+    if (favorites.length >= 5) { setFavError("You can only pin up to 5 favourites."); return; }
+    setFavAdding(true);
+    try {
+      const r = await fetch("/api/favorites", {
+        method: "POST", headers: authHeaders(), body: JSON.stringify({ quoteId }),
+      });
+      const d = await r.json();
+      if (!r.ok) { setFavError(d.error || "Couldn't add favourite."); return; }
+      setFavorites(d.favorites);
+      setFavSearch(""); setFavSearchResults([]);
+    } finally { setFavAdding(false); }
+  };
+
+  const addFavoriteManual = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setFavError(""); setFavNote("");
+    if (favText.trim().length < 10) { setFavError("Quote must be at least 10 characters."); return; }
+    if (!favAuthor.trim()) { setFavError("Author is required."); return; }
+    if (favorites.length >= 5) { setFavError("You can only pin up to 5 favourites."); return; }
+    setFavAdding(true);
+    try {
+      const r = await fetch("/api/favorites", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          text: favText.trim(),
+          author: favAuthor.trim(),
+          source: favSource.trim() || undefined,
+          year: favYear.trim() ? Number(favYear.trim()) : undefined,
+        }),
+      });
+      const d = await r.json();
+      if (!r.ok) { setFavError(d.error || "Couldn't add favourite."); return; }
+      setFavorites(d.favorites);
+      if (d.matchedExisting) setFavNote("That matched a quote already on the site — we pinned it instead of creating a duplicate.");
+      setFavText(""); setFavAuthor(""); setFavSource(""); setFavYear("");
+    } finally { setFavAdding(false); }
+  };
+
+  const removeFavorite = async (quoteId: string) => {
+    const r = await fetch(`/api/favorites/${quoteId}`, { method: "DELETE", headers: authHeaders() });
+    if (r.ok) { const d = await r.json(); setFavorites(d.favorites); }
+  };
+
+  const moveFavorite = async (index: number, dir: -1 | 1) => {
+    const target = index + dir;
+    if (target < 0 || target >= favorites.length) return;
+    const next = [...favorites];
+    [next[index], next[target]] = [next[target], next[index]];
+    setFavorites(next);
+    const r = await fetch("/api/favorites/order", {
+      method: "PUT", headers: authHeaders(),
+      body: JSON.stringify({ quoteIds: next.map(f => f.id) }),
+    });
+    if (r.ok) { const d = await r.json(); setFavorites(d.favorites); }
+    else { loadFavorites(); }
+  };
+
   // ── Collections ────────────────────────────────────────────────────────────
-  const [collections, setCollections] = useState<Collection[]>(loadCollections);
+  const {
+    collections,
+    createCollection: createCollectionApi,
+    deleteCollection: deleteCollectionApi,
+    updateCollection: updateCollectionApi,
+    addToCollection,
+    removeFromCollection,
+  } = useCollections();
   const [newColName, setNewColName] = useState("");
   const [newColDesc, setNewColDesc] = useState("");
   const [expandedCol, setExpandedCol] = useState<string | null>(null);
 
-  useEffect(() => { saveCollections(collections); }, [collections]);
-
   const createCollection = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newColName.trim()) return;
-    const col: Collection = { id: `col_${Date.now()}`, name: newColName.trim(), description: newColDesc.trim() || undefined, quoteIds: [] };
-    setCollections(prev => [...prev, col]);
+    createCollectionApi(newColName.trim(), newColDesc.trim() || undefined);
     setNewColName("");
     setNewColDesc("");
   };
 
-  const deleteCollection = (id: string) => setCollections(prev => prev.filter(c => c.id !== id));
+  const deleteCollection = (id: string) => deleteCollectionApi(id);
 
   const toggleQuoteInCollection = (colId: string, quoteId: string) => {
-    setCollections(prev => prev.map(c =>
-      c.id === colId
-        ? { ...c, quoteIds: c.quoteIds.includes(quoteId) ? c.quoteIds.filter(i => i !== quoteId) : [...c.quoteIds, quoteId] }
-        : c
-    ));
+    const col = collections.find(c => c.id === colId);
+    if (!col) return;
+    if (col.quoteIds.includes(quoteId)) removeFromCollection(colId, quoteId);
+    else addToCollection(colId, quoteId);
+  };
+
+  const toggleCollectionVisibility = (colId: string) => {
+    const col = collections.find(c => c.id === colId);
+    if (!col) return;
+    updateCollectionApi(colId, { isPublic: !col.isPublic });
   };
 
   // ── Submissions ──────────────────────────────────────────────────────────
-  // User-submitted quotes feature is not live yet — the tab shows a placeholder.
+  const [submissions, setSubmissions] = useState<Quote[]>([]);
+  const [submissionsLoading, setSubmissionsLoading] = useState(false);
+
+  const loadSubmissions = useCallback(async () => {
+    setSubmissionsLoading(true);
+    try {
+      const r = await fetch("/api/quotes/mine", { headers: authHeaders() });
+      if (r.ok) {
+        const d = await r.json();
+        setSubmissions((d.quotes || []) as Quote[]);
+      }
+    } finally { setSubmissionsLoading(false); }
+  }, []);
+
+  useEffect(() => { if (tab === "submissions") loadSubmissions(); }, [tab, loadSubmissions]);
+
+  const [subText, setSubText] = useState("");
+  const [subAuthor, setSubAuthor] = useState("");
+  const [subSource, setSubSource] = useState("");
+  const [subSourceUrl, setSubSourceUrl] = useState("");
+  const [subYear, setSubYear] = useState("");
+  const [subContext, setSubContext] = useState("");
+  const [subError, setSubError] = useState("");
+  const [subDuplicate, setSubDuplicate] = useState<{ slug: string; text: string; author: string } | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submitTurnstile = useTurnstile();
+
+  const resetSubmitForm = () => {
+    setSubText(""); setSubAuthor(""); setSubSource("");
+    setSubSourceUrl(""); setSubYear(""); setSubContext("");
+  };
+
+  const handleSubmitQuote = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSubError("");
+    setSubDuplicate(null);
+    if (subText.trim().length < 10) { setSubError("Quote must be at least 10 characters."); return; }
+    if (!subAuthor.trim()) { setSubError("Author is required."); return; }
+
+    setSubmitting(true);
+    try {
+      const r = await fetch("/api/quotes/submit", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({
+          text: subText.trim(),
+          author: subAuthor.trim(),
+          source: subSource.trim() || undefined,
+          sourceUrl: subSourceUrl.trim() || undefined,
+          year: subYear.trim() ? Number(subYear.trim()) : undefined,
+          context: subContext.trim() || undefined,
+          turnstileToken: submitTurnstile.token,
+        }),
+      });
+      const d = await r.json();
+      if (r.status === 409) { setSubDuplicate(d.existing); return; }
+      if (!r.ok) { setSubError(d.error || "Submission failed. Please try again."); return; }
+      setSubmissions(prev => [d.quote as Quote, ...prev]);
+      resetSubmitForm();
+      submitTurnstile.reset();
+    } catch {
+      setSubError("Submission failed. Please try again.");
+    } finally {
+      setSubmitting(false);
+    }
+  };
 
   // ── Settings ───────────────────────────────────────────────────────────────
   const [displayName, setDisplayName] = useState("");
   const [bio, setBio] = useState("");
   const [anonymous, setAnonymous] = useState(false);
   const [isSubscribed, setIsSubscribed] = useState(false);
+  const [bookmarksPublic, setBookmarksPublic] = useState(false);
   const [saving, setSaving] = useState(false);
   const [saveMsg, setSaveMsg] = useState("");
 
@@ -258,6 +448,7 @@ export default function MePage() {
       setBio(user.bio || "");
       setAnonymous(user.anonymous || false);
       setIsSubscribed(user.isSubscribed);
+      setBookmarksPublic(user.bookmarksPublic || false);
     }
   }, [user]);
 
@@ -268,7 +459,7 @@ export default function MePage() {
       const r = await fetch("/api/auth/profile", {
         method: "PUT",
         headers: authHeaders(),
-        body: JSON.stringify({ displayName, bio, anonymous, isSubscribed }),
+        body: JSON.stringify({ displayName, bio, anonymous, isSubscribed, bookmarksPublic }),
       });
       if (r.ok) {
         const d = await r.json();
@@ -320,6 +511,7 @@ export default function MePage() {
 
   const TABS: { id: Tab; label: string; icon: React.ElementType }[] = [
     { id: "bookmarks", label: "Bookmarks", icon: Bookmark },
+    { id: "favorites", label: "Favourites", icon: Heart },
     { id: "collections", label: "Collections", icon: FolderHeart },
     { id: "submissions", label: "Submissions", icon: BookOpen },
     { id: "interests", label: "Interests & Newsletter", icon: Tag },
@@ -388,15 +580,6 @@ export default function MePage() {
               {label}
             </button>
           ))}
-          <div className="ml-auto">
-            <button
-              onClick={() => { logout(); navigate("/"); }}
-              className="flex items-center gap-2 h-9 px-4 rounded-full text-xs font-medium text-stone-400 hover:text-red-500 hover:bg-red-50 transition-all"
-            >
-              <LogOut className="w-3.5 h-3.5" />
-              Sign out
-            </button>
-          </div>
         </div>
 
         {/* ── Bookmarks ────────────────────────────────────────────────────── */}
@@ -438,12 +621,185 @@ export default function MePage() {
           </div>
         )}
 
+        {/* ── Favourites ──────────────────────────────────────────────────── */}
+        {tab === "favorites" && (
+          <div className="max-w-2xl">
+            <div className="mb-6 space-y-1">
+              <h2 className="text-sm font-bold text-stone-700">Favourites <span className="font-normal text-stone-400 ml-1">({favorites.length}/5)</span></h2>
+              <p className="text-xs text-stone-400">Pin up to 5 quotes that matter most to you — they're shown at the top of your public profile.</p>
+            </div>
+
+            {favoritesLoading ? (
+              <div className="space-y-3 mb-6">
+                {[...Array(2)].map((_, i) => (
+                  <div key={i} className="h-20 bg-stone-100 rounded-2xl animate-pulse" />
+                ))}
+              </div>
+            ) : favorites.length === 0 ? (
+              <div className="text-center py-10 mb-6">
+                <Heart className="w-8 h-8 text-stone-200 mx-auto mb-3" />
+                <p className="text-stone-400 text-sm">No favourites pinned yet.</p>
+              </div>
+            ) : (
+              <div className="space-y-3 mb-6">
+                {favorites.map((q, i) => (
+                  <div key={q.id} className="bg-white border border-stone-200 rounded-2xl p-4 flex items-start gap-3">
+                    <div className="flex flex-col items-center gap-0.5 pt-0.5 flex-shrink-0">
+                      <button
+                        onClick={() => moveFavorite(i, -1)}
+                        disabled={i === 0}
+                        className="w-5 h-5 rounded flex items-center justify-center text-stone-300 hover:text-stone-600 disabled:opacity-30 disabled:hover:text-stone-300 transition-colors"
+                        title="Move up"
+                      >
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      </button>
+                      <button
+                        onClick={() => moveFavorite(i, 1)}
+                        disabled={i === favorites.length - 1}
+                        className="w-5 h-5 rounded flex items-center justify-center text-stone-300 hover:text-stone-600 disabled:opacity-30 disabled:hover:text-stone-300 transition-colors"
+                        title="Move down"
+                      >
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      </button>
+                    </div>
+                    <div className="flex-1 min-w-0">
+                      {q.status === "pending" && (
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono uppercase tracking-wider bg-amber-50 text-amber-600 px-2 py-0.5 rounded-full mb-1.5">
+                          <Clock className="w-2.5 h-2.5" /> Awaiting review
+                        </span>
+                      )}
+                      <p className="font-serif italic text-stone-800 text-sm leading-relaxed">"{q.text}"</p>
+                      <p className="text-xs font-semibold text-stone-500 mt-1.5">— {q.author}{q.year ? `, ${q.year}` : ""}</p>
+                    </div>
+                    <button
+                      onClick={() => removeFavorite(q.id)}
+                      className="w-7 h-7 rounded-full border border-stone-200 flex items-center justify-center text-stone-300 hover:border-red-200 hover:text-red-400 hover:bg-red-50 transition-colors flex-shrink-0"
+                      title="Remove favourite"
+                    >
+                      <Trash2 className="w-3 h-3" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {favorites.length >= 5 ? (
+              <p className="text-xs text-stone-400 text-center py-4 border border-dashed border-stone-200 rounded-2xl">
+                You've pinned the max of 5. Remove one to add another.
+              </p>
+            ) : (
+              <div className="bg-white border border-stone-200 rounded-2xl p-5">
+                <div className="flex gap-1 mb-4">
+                  <button
+                    onClick={() => setFavMode("search")}
+                    className={`h-7 px-3 rounded-full text-xs font-medium transition-colors ${favMode === "search" ? "bg-stone-900 text-white" : "text-stone-500 hover:bg-stone-100"}`}
+                  >
+                    Find on the site
+                  </button>
+                  <button
+                    onClick={() => setFavMode("manual")}
+                    className={`h-7 px-3 rounded-full text-xs font-medium transition-colors ${favMode === "manual" ? "bg-stone-900 text-white" : "text-stone-500 hover:bg-stone-100"}`}
+                  >
+                    Add a new quote
+                  </button>
+                </div>
+
+                {favMode === "search" ? (
+                  <div>
+                    <div className="relative">
+                      <Search className="w-3.5 h-3.5 text-stone-300 absolute left-3 top-1/2 -translate-y-1/2" />
+                      <input
+                        value={favSearch}
+                        onChange={e => setFavSearch(e.target.value)}
+                        placeholder="Search quotes or authors…"
+                        className="w-full border border-stone-200 rounded-xl pl-8 pr-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                      />
+                    </div>
+                    {favSearching && <p className="text-xs text-stone-300 mt-2">Searching…</p>}
+                    {favSearchResults.length > 0 && (
+                      <div className="mt-3 space-y-1.5">
+                        {favSearchResults.map(q => (
+                          <button
+                            key={q.id}
+                            onClick={() => addFavoriteById(q.id)}
+                            disabled={favAdding}
+                            className="w-full text-left p-2.5 rounded-xl hover:bg-stone-50 transition-colors flex items-center justify-between gap-2 disabled:opacity-50"
+                          >
+                            <div className="min-w-0">
+                              <p className="text-xs font-serif italic text-stone-700 line-clamp-1">"{q.text}"</p>
+                              <p className="text-[10px] text-stone-400 mt-0.5">— {q.author}</p>
+                            </div>
+                            <Plus className="w-3.5 h-3.5 text-stone-300 flex-shrink-0" />
+                          </button>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <form onSubmit={addFavoriteManual} className="space-y-3">
+                    <textarea
+                      value={favText}
+                      onChange={e => setFavText(e.target.value)}
+                      placeholder="The quote itself — at least 10 characters"
+                      maxLength={1000}
+                      rows={2}
+                      className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white resize-none"
+                    />
+                    <div className="grid sm:grid-cols-2 gap-3">
+                      <input
+                        value={favAuthor}
+                        onChange={e => setFavAuthor(e.target.value)}
+                        placeholder="Author"
+                        maxLength={200}
+                        className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                      />
+                      <input
+                        value={favYear}
+                        onChange={e => setFavYear(e.target.value.replace(/[^-\d]/g, ""))}
+                        placeholder="Year (optional)"
+                        maxLength={6}
+                        className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                      />
+                    </div>
+                    <input
+                      value={favSource}
+                      onChange={e => setFavSource(e.target.value)}
+                      placeholder="Source (optional)"
+                      maxLength={200}
+                      className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={favAdding || favText.trim().length < 10 || !favAuthor.trim()}
+                      className="h-9 px-5 rounded-full text-xs font-bold text-white transition-colors disabled:opacity-40 flex items-center gap-2"
+                      style={{ background: BRAND }}
+                    >
+                      <Plus className="w-3.5 h-3.5" /> {favAdding ? "Adding…" : "Pin this quote"}
+                    </button>
+                  </form>
+                )}
+
+                {favError && (
+                  <p className="text-xs text-red-500 flex items-center gap-1.5 mt-3">
+                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" /> {favError}
+                  </p>
+                )}
+                {favNote && (
+                  <p className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-xl p-2.5 mt-3">
+                    {favNote}
+                  </p>
+                )}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* ── Collections ──────────────────────────────────────────────────── */}
         {tab === "collections" && (
           <div className="max-w-3xl">
             <div className="mb-6 space-y-1">
               <h2 className="text-sm font-bold text-stone-700">Collections</h2>
-              <p className="text-xs text-stone-400">Organise your bookmarks into named folders. Folders are stored locally on this device.</p>
+              <p className="text-xs text-stone-400">Organise your bookmarks into named folders. Mark a folder "Visible" to show it on your public profile.</p>
             </div>
 
             {/* Create folder */}
@@ -516,6 +872,18 @@ export default function MePage() {
                           </span>
                         </button>
                         <button
+                          onClick={() => toggleCollectionVisibility(col.id)}
+                          className={`h-7 px-2.5 rounded-full flex items-center gap-1.5 text-[10px] font-medium transition-colors flex-shrink-0 ${
+                            col.isPublic
+                              ? "bg-stone-900 text-white"
+                              : "text-stone-400 border border-stone-200 hover:text-stone-600 hover:border-stone-300"
+                          }`}
+                          title={col.isPublic ? "Visible on your profile — click to make private" : "Private — click to show on your profile"}
+                        >
+                          {col.isPublic ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                          {col.isPublic ? "Visible" : "Private"}
+                        </button>
+                        <button
                           onClick={() => { if (window.confirm(`Delete "${col.name}"?`)) deleteCollection(col.id); }}
                           className="w-7 h-7 rounded-full flex items-center justify-center text-stone-300 hover:text-red-400 hover:bg-red-50 transition-colors flex-shrink-0"
                           title="Delete collection"
@@ -561,17 +929,137 @@ export default function MePage() {
 
         {/* ── Submissions ──────────────────────────────────────────────────── */}
         {tab === "submissions" && (
-          <div>
-            <div className="flex items-center justify-between mb-5">
-              <h2 className="text-sm font-bold text-stone-700">Your submitted quotes</h2>
+          <div className="max-w-3xl">
+            <div className="mb-6 space-y-1">
+              <h2 className="text-sm font-bold text-stone-700">Submit a quote</h2>
+              <p className="text-xs text-stone-400">Submissions are reviewed before they go live — you'll see the status here once you send one in.</p>
             </div>
-            <div className="text-center py-20">
-              <div className="w-12 h-12 rounded-full flex items-center justify-center mx-auto mb-4" style={{ background: `${BRAND}14` }}>
-                <Sparkles className="w-5 h-5" style={{ color: BRAND }} />
+
+            {/* Submission form */}
+            <div className="bg-white border border-stone-200 rounded-2xl p-5 mb-8">
+              <form onSubmit={handleSubmitQuote} className="space-y-3">
+                <div className="space-y-1.5">
+                  <label className="text-xs font-medium text-stone-600">Quote text</label>
+                  <textarea
+                    value={subText}
+                    onChange={e => setSubText(e.target.value)}
+                    placeholder="The quote itself — at least 10 characters"
+                    maxLength={1000}
+                    rows={3}
+                    className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white resize-none"
+                  />
+                  <p className="text-[10px] text-stone-300 text-right">{subText.length}/1000</p>
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <input
+                    value={subAuthor}
+                    onChange={e => setSubAuthor(e.target.value)}
+                    placeholder="Author"
+                    maxLength={200}
+                    className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                  />
+                  <input
+                    value={subYear}
+                    onChange={e => setSubYear(e.target.value.replace(/[^-\d]/g, ""))}
+                    placeholder="Year (optional)"
+                    maxLength={6}
+                    className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                  />
+                </div>
+
+                <div className="grid sm:grid-cols-2 gap-3">
+                  <input
+                    value={subSource}
+                    onChange={e => setSubSource(e.target.value)}
+                    placeholder="Source — book, speech, etc. (optional)"
+                    maxLength={200}
+                    className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                  />
+                  <input
+                    value={subSourceUrl}
+                    onChange={e => setSubSourceUrl(e.target.value)}
+                    placeholder="Source URL (optional)"
+                    maxLength={500}
+                    className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white"
+                  />
+                </div>
+
+                <textarea
+                  value={subContext}
+                  onChange={e => setSubContext(e.target.value)}
+                  placeholder="Context — why this quote matters (optional)"
+                  maxLength={1000}
+                  rows={2}
+                  className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-stone-50 focus:outline-none focus:ring-2 focus:ring-stone-900/10 focus:bg-white resize-none"
+                />
+
+                <submitTurnstile.Widget />
+
+                {subError && (
+                  <p className="text-xs text-red-500 flex items-center gap-1.5">
+                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" /> {subError}
+                  </p>
+                )}
+                {subDuplicate && (
+                  <div className="text-xs text-amber-700 bg-amber-50 border border-amber-100 rounded-xl p-3 flex items-start gap-2">
+                    <AlertCircle className="w-3.5 h-3.5 flex-shrink-0 mt-0.5" />
+                    <span>
+                      This looks like it's already on the site — "{subDuplicate.text}" — {subDuplicate.author}.{" "}
+                      <Link to={`/q/${subDuplicate.slug}`} className="underline hover:text-amber-900">View it</Link>.
+                    </span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={submitting || subText.trim().length < 10 || !subAuthor.trim()}
+                  className="h-9 px-6 rounded-full text-xs font-bold text-white transition-colors disabled:opacity-40 flex items-center gap-2"
+                  style={{ background: BRAND }}
+                >
+                  {submitting ? <Clock className="w-3.5 h-3.5 animate-spin" /> : <Send className="w-3.5 h-3.5" />}
+                  {submitting ? "Submitting…" : "Submit for review"}
+                </button>
+              </form>
+            </div>
+
+            {/* Past submissions */}
+            <h3 className="text-xs font-bold uppercase tracking-wider text-stone-400 mb-4">
+              Your submissions <span className="font-normal normal-case text-stone-300">({submissions.length})</span>
+            </h3>
+            {submissionsLoading ? (
+              <div className="space-y-3">
+                {[...Array(2)].map((_, i) => (
+                  <div key={i} className="h-20 bg-stone-100 rounded-2xl animate-pulse" />
+                ))}
               </div>
-              <p className="text-sm font-semibold text-stone-700">Submit your own quotes</p>
-              <p className="text-stone-400 text-sm mt-1.5">Feature coming soon — you'll soon be able to submit quotes for the collection.</p>
-            </div>
+            ) : submissions.length === 0 ? (
+              <div className="text-center py-16">
+                <BookOpen className="w-8 h-8 text-stone-200 mx-auto mb-3" />
+                <p className="text-stone-400 text-sm">No submissions yet.</p>
+                <p className="text-stone-300 text-xs mt-1">Submit a quote above — you'll see its review status here.</p>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {submissions.map(q => (
+                  <div key={q.id} className="bg-white border border-stone-200 rounded-2xl p-4">
+                    <div className="flex items-start justify-between gap-3">
+                      <div className="flex-1 min-w-0">
+                        {q.status === "published" ? (
+                          <Link to={`/q/${q.slug}`} className="block">
+                            <p className="font-serif italic text-stone-800 text-sm leading-relaxed hover:text-stone-600 transition-colors">"{q.text}"</p>
+                          </Link>
+                        ) : (
+                          <p className="font-serif italic text-stone-800 text-sm leading-relaxed">"{q.text}"</p>
+                        )}
+                        <p className="text-xs font-semibold text-stone-500 mt-1.5">— {q.author}{q.year ? `, ${q.year}` : ""}</p>
+                      </div>
+                      <SubmissionStatusBadge status={q.status} />
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
           </div>
         )}
 
@@ -692,6 +1180,25 @@ export default function MePage() {
                   className={`relative flex-shrink-0 w-11 h-6 rounded-full transition-colors mt-0.5 ${anonymous ? "bg-stone-700" : "bg-stone-200"}`}
                 >
                   <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${anonymous ? "translate-x-5" : ""}`} />
+                </button>
+              </div>
+
+              {/* Bookmarks visibility toggle */}
+              <div className="flex items-start justify-between gap-4 pt-1 border-t border-stone-100 mt-1">
+                <div className="pt-3">
+                  <p className="text-xs font-semibold text-stone-700 flex items-center gap-1.5">
+                    <Bookmark className="w-3.5 h-3.5 text-stone-400" />
+                    Show bookmarks on your profile
+                  </p>
+                  <p className="text-[11px] text-stone-400 mt-0.5">
+                    Off by default. When on, your bookmarked quotes are visible to anyone who visits @{user.handle}.
+                  </p>
+                </div>
+                <button
+                  onClick={() => setBookmarksPublic(v => !v)}
+                  className={`relative flex-shrink-0 w-11 h-6 rounded-full transition-colors mt-4 ${bookmarksPublic ? "bg-stone-700" : "bg-stone-200"}`}
+                >
+                  <span className={`absolute top-0.5 left-0.5 w-5 h-5 rounded-full bg-white shadow transition-transform ${bookmarksPublic ? "translate-x-5" : ""}`} />
                 </button>
               </div>
             </div>

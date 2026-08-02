@@ -1,5 +1,5 @@
 import React, { useState } from "react";
-import { FolderHeart, Plus, Copy, Check, Download, Bookmark, Trash, BookOpen, Sparkles } from "lucide-react";
+import { FolderHeart, Plus, Copy, Check, Download, Bookmark, Trash, BookOpen, Sparkles, Eye, EyeOff } from "lucide-react";
 import { Quote, CustomCollection } from "../types";
 
 interface ReadingListManagerProps {
@@ -7,7 +7,9 @@ interface ReadingListManagerProps {
   savedQuoteIds: string[];
   setSavedQuoteIds: (ids: string[]) => void;
   collections: CustomCollection[];
-  setCollections: (cols: CustomCollection[]) => void;
+  onCreateCollection: (name: string, description?: string) => void;
+  onDeleteCollection: (id: string) => void;
+  onUpdateCollection: (id: string, fields: Partial<{ name: string; description: string; isPublic: boolean }>) => void;
   onRemoveFavorite: (id: string) => void;
   onRemoveFromCollection: (colId: string, quoteId: string) => void;
 }
@@ -17,7 +19,9 @@ export default function ReadingListManager({
   savedQuoteIds,
   setSavedQuoteIds,
   collections,
-  setCollections,
+  onCreateCollection,
+  onDeleteCollection,
+  onUpdateCollection,
   onRemoveFavorite,
   onRemoveFromCollection,
 }: ReadingListManagerProps) {
@@ -30,21 +34,13 @@ export default function ReadingListManager({
   const handleCreateCollection = (e: React.FormEvent) => {
     e.preventDefault();
     if (!newColName.trim()) return;
-
-    const newCol: CustomCollection = {
-      id: `col_${Date.now()}`,
-      name: newColName.trim(),
-      description: newColDesc.trim() || undefined,
-      quoteIds: [],
-    };
-
-    setCollections([...collections, newCol]);
+    onCreateCollection(newColName.trim(), newColDesc.trim() || undefined);
     setNewColName("");
     setNewColDesc("");
   };
 
   const handleDeleteCollection = (id: string) => {
-    setCollections(collections.filter((c) => c.id !== id));
+    onDeleteCollection(id);
   };
 
   // Generate tag-based organized export text
@@ -186,9 +182,23 @@ export default function ReadingListManager({
                         {col.description && (
                           <p className="text-xs text-[#6B665E] mt-1 italic">{col.description}</p>
                         )}
-                        <span className="text-[10px] font-mono font-bold uppercase tracking-wider bg-[#F5F2ED] border border-[#E5E1D9] text-[#1A1A1A] px-2.5 py-0.5 rounded mt-3 inline-block">
-                          {col.quoteIds.length} cards included
-                        </span>
+                        <div className="flex items-center gap-2 mt-3">
+                          <span className="text-[10px] font-mono font-bold uppercase tracking-wider bg-[#F5F2ED] border border-[#E5E1D9] text-[#1A1A1A] px-2.5 py-0.5 rounded inline-block">
+                            {col.quoteIds.length} cards included
+                          </span>
+                          <button
+                            onClick={() => onUpdateCollection(col.id, { isPublic: !col.isPublic })}
+                            className={`text-[10px] font-mono font-bold uppercase tracking-wider px-2.5 py-0.5 rounded inline-flex items-center gap-1 border transition cursor-pointer ${
+                              col.isPublic
+                                ? "bg-[#1A1A1A] text-white border-[#1A1A1A]"
+                                : "bg-white text-[#9A948C] border-[#E5E1D9] hover:text-[#1A1A1A]"
+                            }`}
+                            title={col.isPublic ? "Visible on your profile — click to make private" : "Private — click to make visible on your profile"}
+                          >
+                            {col.isPublic ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                            {col.isPublic ? "Visible on your profile" : "Private"}
+                          </button>
+                        </div>
                       </div>
 
                       {items.length > 0 && (

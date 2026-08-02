@@ -45,12 +45,16 @@ dotenv.config();
 import {
   testConnection, runMigrations,
   getUserById, getUserByEmail, getUserByHandle, getAllUsers,
-  createUser, updateUser, deleteUser, toggleBookmark,
+  createUser, updateUser, deleteUser, toggleBookmark, addSubmittedQuoteId,
   getAuthorBySlug, getAllAuthors, upsertAuthor,
   getAllRuntimeQuotesPaginated, getRuntimeQuoteStatusCounts,
   getRuntimeQuoteBySlug, getRuntimeQuoteEnrichment, createRuntimeQuote,
   updateRuntimeQuote, deleteRuntimeQuote, bulkSetRuntimeQuoteStatus, bulkEditRuntimeQuotes,
-  deletePendingWikiquoteQuotes,
+  deletePendingWikiquoteQuotes, countUserSubmissionsSince, getRuntimeQuotesBySubmitter,
+  findSimilarQuote, getFavorites, setFavorites, getRuntimeQuotesByIds,
+  getCollections, getPublicCollections, getCollectionById, getPublicCollectionById, createCollection,
+  updateCollection, deleteCollection, addQuoteToCollection, removeQuoteFromCollection,
+  type DbCollection,
   getComments, createComment, likeComment, deleteComment, getAllComments,
   addSubscriber, getAllSubscribers, setSubscriberStatus,
   getUserCount, getSubscriberCount, getUserCountByRole,
@@ -166,6 +170,16 @@ const aiLimiter = rateLimit({
   message: { error: "AI rate limit reached — please wait a few minutes." },
 });
 
+// Public quote submissions: IP-level guard layered on top of the per-user
+// daily cap enforced in the route handler itself.
+const submitLimiter = rateLimit({
+  windowMs: 10 * 60_000,
+  max: 10,
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: { error: "Too many submissions — please slow down." },
+});
+
 // Rate-limit only the API — never throttle static asset delivery.
 app.use("/api", generalLimiter);
 app.use("/api/auth/login",           authLimiter);
@@ -174,6 +188,7 @@ app.use("/api/auth/forgot-password", authLimiter);
 app.use("/api/auth/change-password", authLimiter);
 app.use("/api/auth/verify-email",        authLimiter);
 app.use("/api/auth/resend-verification", authLimiter);
+app.use("/api/quotes/submit",        submitLimiter);
 app.use("/api/quotes/:id/insights",  aiLimiter);
 app.use("/api/discussions/:id/ai-counterpoint", aiLimiter);
 app.use("/api/admin/extract-youtube", aiLimiter);
@@ -230,6 +245,7 @@ const ProfileSchema = z.object({
   anonymous:   z.boolean().optional(),
   interests:   z.array(z.string().max(40)).max(20).optional(),
   isSubscribed:z.boolean().optional(),
+  bookmarksPublic: z.boolean().optional(),
 });
 
 const SubscribeSchema = z.object({
@@ -259,6 +275,67 @@ const QuoteCreateSchema = z.object({
   tags:       z.array(z.string().max(40)).max(20).optional().default([]),
   sourceType: z.string().max(40).optional().default("unknown"),
 });
+
+const QuoteSubmitSchema = z.object({
+  text:       z.string().min(10).max(1000).trim(),
+  author:     z.string().min(1).max(200).trim(),
+  source:     z.string().max(200).optional().default(""),
+  sourceUrl:  z.string().url().optional().or(z.literal("")).optional(),
+  year:       z.number().int().min(-3000).max(2100).optional(),
+  context:    z.string().max(1000).optional().default(""),
+  tags:       z.array(z.string().max(40)).max(20).optional().default([]),
+  turnstileToken: z.string().optional(),
+});
+
+const MAX_FAVORITES = 5;
+
+const FavoriteAddSchema = z.union([
+  z.object({ quoteId: z.string().min(1) }),
+  z.object({
+    text:   z.string().min(10).max(1000).trim(),
+    author: z.string().min(1).max(200).trim(),
+    source: z.string().max(200).optional(),
+    year:   z.number().int().min(-3000).max(2100).optional(),
+  }),
+]);
+
+const FavoriteOrderSchema = z.object({
+  quoteIds: z.array(z.string().min(1)).max(MAX_FAVORITES),
+});
+
+const CollectionCreateSchema = z.object({
+  name:        z.string().min(1).max(100).trim(),
+  description: z.string().max(300).optional().default(""),
+  isPublic:    z.boolean().optional().default(false),
+});
+
+const CollectionUpdateSchema = z.object({
+  name:        z.string().min(1).max(100).trim().optional(),
+  description: z.string().max(300).optional(),
+  isPublic:    z.boolean().optional(),
+});
+
+const CollectionQuoteSchema = z.object({ quoteId: z.string().min(1) });
+
+const CollectionImportSchema = z.object({
+  collections: z.array(z.object({
+    name:        z.string().min(1).max(100).trim(),
+    description: z.string().max(300).optional(),
+    quoteIds:    z.array(z.string()).max(500).optional().default([]),
+  })).max(200),
+});
+
+function collectionToClient(c: DbCollection) {
+  return {
+    id:          c.id,
+    name:        c.name,
+    description: c.description || undefined,
+    quoteIds:    c.quote_ids || [],
+    isPublic:    c.is_public,
+    userId:      c.user_id,
+    createdAt:   c.created_at,
+  };
+}
 
 // ── JWT secret safety check ───────────────────────────────────────────────────
 if (IS_PROD && process.env.JWT_SECRET === "ic-dev-secret-change-in-production") {
@@ -599,6 +676,7 @@ function sanitiseUser(u: any) {
     isSubscribed:     u.isSubscribed || false,
     emailVerified:    u.emailVerified || false,
     interests:        u.interests || [],
+    bookmarksPublic:  u.bookmarksPublic || false,
   };
 }
 
@@ -1029,7 +1107,7 @@ app.put("/api/auth/profile", validate(ProfileSchema), async (req: any, res) => {
   const existing = await getUserById(payload.sub);
   if (!existing) return res.status(404).json({ error: "User not found" });
 
-  const { displayName, bio, anonymous, interests, isSubscribed } = req.validated as z.infer<typeof ProfileSchema>;
+  const { displayName, bio, anonymous, interests, isSubscribed, bookmarksPublic } = req.validated as z.infer<typeof ProfileSchema>;
   const fields: any = {};
 
   if (displayName && typeof displayName === "string") {
@@ -1048,6 +1126,7 @@ app.put("/api/auth/profile", validate(ProfileSchema), async (req: any, res) => {
   }
   if (Array.isArray(interests))           fields.interests   = interests;
   if (typeof isSubscribed === "boolean")  fields.isSubscribed = isSubscribed;
+  if (typeof bookmarksPublic === "boolean") fields.bookmarksPublic = bookmarksPublic;
 
   const user = await updateUser(payload.sub, fields);
   res.json({ user: sanitiseUser(user!) });
@@ -1065,6 +1144,235 @@ app.post("/api/quotes/:id/bookmark", async (req, res) => {
   res.json({ bookmarked, savedQuoteIds: user.savedQuoteIds });
 });
 
+// Users submit quotes for moderation — mirrors the admin create path but
+// forces status:'pending' and runs dedup against the whole runtime_quotes table
+// (not just published) so two users can't both queue the same quote.
+const MAX_SUBMISSIONS_PER_DAY = 10;
+
+app.post("/api/quotes/submit", authMiddleware, validate(QuoteSubmitSchema), async (req: any, res) => {
+  const { text, author, source, sourceUrl, year, context, tags, turnstileToken } =
+    req.validated as z.infer<typeof QuoteSubmitSchema>;
+
+  if (!(await verifyTurnstile(turnstileToken, req.ip))) {
+    return res.status(400).json({ error: "Verification failed. Please try again." });
+  }
+
+  const since = new Date(Date.now() - 24 * 60 * 60 * 1000);
+  const recentCount = await countUserSubmissionsSince(req.userId, since);
+  if (recentCount >= MAX_SUBMISSIONS_PER_DAY) {
+    return res.status(429).json({
+      error: `You've reached the daily limit of ${MAX_SUBMISSIONS_PER_DAY} submissions. Try again tomorrow.`,
+    });
+  }
+
+  const dup = await findSimilarQuote(text);
+  if (dup) {
+    return res.status(409).json({
+      error: "This quote is already on the site.",
+      existing: { slug: dup.slug, text: dup.text, author: dup.author },
+    });
+  }
+
+  const newQuote = await createRuntimeQuote({
+    id:         `q_${Date.now()}`,
+    slug:       slugify(text, author),
+    text, author,
+    source:     source || "",
+    sourceUrl:  sourceUrl || null,
+    year:       year ? Number(year) : null,
+    category:   "Uncategorized",
+    context:    context || "",
+    tags,
+    sourceType: "unknown",
+    status:     "pending",
+    submittedBy:req.userId,
+  });
+  await addSubmittedQuoteId(req.userId, newQuote.id);
+
+  res.status(201).json({ ok: true, quote: normalizeDbRow(newQuote) });
+});
+
+// Owner's own submissions, all statuses (pending/published/rejected) — the
+// public profile filters this down to published-only itself.
+app.get("/api/quotes/mine", authMiddleware, async (req: any, res) => {
+  const rows = await getRuntimeQuotesBySubmitter(req.userId);
+  res.json({ quotes: rows.map(normalizeDbRow) });
+});
+
+// ── Favorites (up to 5 per user, ordered) ─────────────────────────────────────
+
+// Resolves a user's ordered favourite rows to full quote objects (any status,
+// so a user's own pending pin still resolves — the caller badges by status).
+// Silently drops ids that no longer resolve to a quote (e.g. deleted).
+async function resolveFavorites(userId: string) {
+  const favs = await getFavorites(userId);
+  const quotes = await getRuntimeQuotesByIds(favs.map(f => f.quote_id));
+  const byId = new Map(quotes.map((q: any) => [q.id, q]));
+  return favs.map(f => byId.get(f.quote_id)).filter(Boolean).map(normalizeDbRow);
+}
+
+app.get("/api/user/:handle/favorites", async (req, res) => {
+  const user = await getUserByHandle(req.params.handle);
+  if (!user) return res.status(404).json({ error: "User not found" });
+  res.json({ favorites: await resolveFavorites(user.id) });
+});
+
+app.post("/api/favorites", authMiddleware, validate(FavoriteAddSchema), async (req: any, res) => {
+  const body = req.validated as z.infer<typeof FavoriteAddSchema>;
+  const existing = await getFavorites(req.userId);
+  if (existing.length >= MAX_FAVORITES) {
+    return res.status(400).json({ error: `You can only pin up to ${MAX_FAVORITES} favourites.` });
+  }
+
+  let quoteId: string;
+  let matchedExisting = false;
+
+  if ("quoteId" in body) {
+    const q = await getRuntimeQuoteBySlug(body.quoteId);
+    if (!q) return res.status(404).json({ error: "Quote not found" });
+    quoteId = q.id;
+  } else {
+    const dup = await findSimilarQuote(body.text);
+    if (dup) {
+      quoteId = dup.id;
+      matchedExisting = true;
+    } else {
+      const created = await createRuntimeQuote({
+        id:         `q_${Date.now()}`,
+        slug:       slugify(body.text, body.author),
+        text:       body.text,
+        author:     body.author,
+        source:     body.source || "",
+        year:       body.year ?? null,
+        category:   "Uncategorized",
+        sourceType: "unknown",
+        status:     "pending",
+        submittedBy:req.userId,
+      });
+      await addSubmittedQuoteId(req.userId, created.id);
+      quoteId = created.id;
+    }
+  }
+
+  if (existing.some(f => f.quote_id === quoteId)) {
+    return res.status(409).json({ error: "Already in your favourites." });
+  }
+
+  await setFavorites(req.userId, [...existing.map(f => f.quote_id), quoteId]);
+  res.status(201).json({ ok: true, matchedExisting, favorites: await resolveFavorites(req.userId) });
+});
+
+app.delete("/api/favorites/:quoteId", authMiddleware, async (req: any, res) => {
+  const existing = await getFavorites(req.userId);
+  const next = existing.filter(f => f.quote_id !== req.params.quoteId).map(f => f.quote_id);
+  await setFavorites(req.userId, next);
+  res.json({ ok: true, favorites: await resolveFavorites(req.userId) });
+});
+
+app.put("/api/favorites/order", authMiddleware, validate(FavoriteOrderSchema), async (req: any, res) => {
+  const { quoteIds } = req.validated as z.infer<typeof FavoriteOrderSchema>;
+  const existing = await getFavorites(req.userId);
+  const existingIds = new Set(existing.map(f => f.quote_id));
+  if (quoteIds.length !== existing.length || !quoteIds.every(id => existingIds.has(id))) {
+    return res.status(400).json({ error: "quoteIds must match your current favourites exactly." });
+  }
+  await setFavorites(req.userId, quoteIds);
+  res.json({ ok: true, favorites: await resolveFavorites(req.userId) });
+});
+
+// ── Collections (user-owned, per-collection is_public — default private) ────
+
+app.get("/api/collections", authMiddleware, async (req: any, res) => {
+  const cols = await getCollections(req.userId);
+  res.json({ collections: cols.map(collectionToClient) });
+});
+
+app.post("/api/collections", authMiddleware, validate(CollectionCreateSchema), async (req: any, res) => {
+  const { name, description, isPublic } = req.validated as z.infer<typeof CollectionCreateSchema>;
+  const created = await createCollection({
+    id: `col_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    userId: req.userId, name, description, isPublic,
+  });
+  res.status(201).json({ ok: true, collection: collectionToClient(created) });
+});
+
+app.put("/api/collections/:id", authMiddleware, validate(CollectionUpdateSchema), async (req: any, res) => {
+  const fields = req.validated as z.infer<typeof CollectionUpdateSchema>;
+  const updated = await updateCollection(req.params.id, req.userId, fields);
+  if (!updated) return res.status(404).json({ error: "Collection not found" });
+  res.json({ ok: true, collection: collectionToClient(updated) });
+});
+
+app.delete("/api/collections/:id", authMiddleware, async (req: any, res) => {
+  const deleted = await deleteCollection(req.params.id, req.userId);
+  if (!deleted) return res.status(404).json({ error: "Collection not found" });
+  res.json({ ok: true });
+});
+
+app.post("/api/collections/:id/quotes", authMiddleware, validate(CollectionQuoteSchema), async (req: any, res) => {
+  const { quoteId } = req.validated as z.infer<typeof CollectionQuoteSchema>;
+  const owned = await getCollectionById(req.params.id, req.userId);
+  if (!owned) return res.status(404).json({ error: "Collection not found" });
+  await addQuoteToCollection(req.params.id, quoteId);
+  res.json({ ok: true, collection: collectionToClient((await getCollectionById(req.params.id, req.userId))!) });
+});
+
+app.delete("/api/collections/:id/quotes/:quoteId", authMiddleware, async (req: any, res) => {
+  const owned = await getCollectionById(req.params.id, req.userId);
+  if (!owned) return res.status(404).json({ error: "Collection not found" });
+  await removeQuoteFromCollection(req.params.id, req.params.quoteId);
+  res.json({ ok: true, collection: collectionToClient((await getCollectionById(req.params.id, req.userId))!) });
+});
+
+// One-time localStorage → server migration. Server-side idempotency guard:
+// skips the import if the user already has server-side collections (from an
+// earlier import, or another device), so a stray retry never double-imports.
+app.post("/api/collections/import", authMiddleware, validate(CollectionImportSchema), async (req: any, res) => {
+  const { collections: incoming } = req.validated as z.infer<typeof CollectionImportSchema>;
+  const existing = await getCollections(req.userId);
+  if (existing.length > 0) {
+    return res.json({ ok: true, imported: 0, collections: existing.map(collectionToClient) });
+  }
+  for (let i = 0; i < incoming.length; i++) {
+    const c = incoming[i];
+    const col = await createCollection({
+      id: `col_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      userId: req.userId, name: c.name, description: c.description || "", isPublic: false, position: i,
+    });
+    for (const quoteId of c.quoteIds) await addQuoteToCollection(col.id, quoteId);
+  }
+  const final = await getCollections(req.userId);
+  res.status(201).json({ ok: true, imported: incoming.length, collections: final.map(collectionToClient) });
+});
+
+app.get("/api/user/:handle/collections", async (req, res) => {
+  const user = await getUserByHandle(req.params.handle);
+  if (!user) return res.status(404).json({ error: "User not found" });
+  const cols = await getPublicCollections(user.id);
+  res.json({ collections: cols.map(collectionToClient) });
+});
+
+// Lazily resolves one public collection's quotes — the profile page only
+// calls this when the user expands a collection, not for every collection
+// on page load.
+app.get("/api/collections/:id/quotes", async (req, res) => {
+  const col = await getPublicCollectionById(req.params.id);
+  if (!col) return res.status(404).json({ error: "Collection not found" });
+  const resolved = await getRuntimeQuotesByIds(col.quote_ids);
+  const byId = new Map(resolved.map((q: any) => [q.id, q]));
+  const ordered = col.quote_ids.map(id => byId.get(id)).filter(Boolean).map(normalizeDbRow);
+  res.json({ collection: collectionToClient(col), quotes: ordered });
+});
+
+// Published-only submissions for the public profile (the owner's /me sees
+// all statuses via /api/quotes/mine).
+app.get("/api/user/:handle/submissions", async (req, res) => {
+  const user = await getUserByHandle(req.params.handle);
+  if (!user) return res.status(404).json({ error: "User not found" });
+  const rows = await getRuntimeQuotesBySubmitter(user.id);
+  res.json({ quotes: rows.filter((r: any) => r.status === "published").map(normalizeDbRow) });
+});
+
 app.get("/api/user/:handle", async (req, res) => {
   const user = await getUserByHandle(req.params.handle);
   if (!user) return res.status(404).json({ error: "User not found" });
@@ -1072,13 +1380,26 @@ app.get("/api/user/:handle", async (req, res) => {
     id: user.id, name: user.anonymous ? "Anonymous" : user.displayName,
     handle: user.handle, avatar: user.avatar, bio: user.bio || "",
     joinedAt: user.createdAt, anonymous: user.anonymous || false,
-    savedQuoteIds: user.savedQuoteIds, submittedQuoteIds: user.submittedQuoteIds || [],
+    bookmarksPublic: user.bookmarksPublic || false,
+    // Bookmarks are private by default — never leak them unless the owner opted in.
+    savedQuoteIds: user.bookmarksPublic ? user.savedQuoteIds : [],
+    submittedQuoteIds: user.submittedQuoteIds || [],
   });
 });
 
 app.get("/api/user/:handle/quotes", async (req, res) => {
   const user = await getUserByHandle(req.params.handle);
   if (!user) return res.status(404).json({ error: "User not found" });
+
+  // The owner can always see their own bookmarks from /me regardless of the
+  // public-visibility setting; everyone else is gated by bookmarksPublic.
+  const token = (req.headers.authorization || "").replace("Bearer ", "").trim();
+  const payload = token ? verifyToken(token) : null;
+  const isOwner = !!payload && payload.sub === user.id;
+
+  if (!user.bookmarksPublic && !isOwner) {
+    return res.status(403).json({ error: "This user's bookmarks are private" });
+  }
   const allQuotes = await getPublishedSnapshot();
   const saved = allQuotes.filter(q => (user.savedQuoteIds || []).includes(q.id));
   res.json({ quotes: saved });
@@ -2247,13 +2568,15 @@ interface MetaTags {
   image?: string;
   url: string;
   type?: "website" | "article";
+  noindex?: boolean;
 }
 
-function renderMetaTagsHtml({ title, description, image, url, type = "website" }: MetaTags): string {
+function renderMetaTagsHtml({ title, description, image, url, type = "website", noindex = false }: MetaTags): string {
   const desc = description || DEFAULT_DESC_META;
   const img  = image || `${SITE_URL}/api/og/default`;
   return [
     `<title>${escapeHtml(title)}</title>`,
+    noindex ? `<meta name="robots" content="noindex, follow" />` : "",
     `<meta name="description" content="${escapeHtml(desc)}" />`,
     `<link rel="canonical" href="${escapeHtml(url)}" />`,
     `<meta property="og:site_name" content="${SITE_NAME_META}" />`,
@@ -2271,7 +2594,7 @@ function renderMetaTagsHtml({ title, description, image, url, type = "website" }
     `<meta name="twitter:title" content="${escapeHtml(title)}" />`,
     `<meta name="twitter:description" content="${escapeHtml(desc)}" />`,
     `<meta name="twitter:image" content="${escapeHtml(img)}" />`,
-  ].join("\n    ");
+  ].filter(Boolean).join("\n    ");
 }
 
 // Strips the <title> the static shell ships with and inserts our tags right
@@ -2330,6 +2653,29 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
         description: `Browse, read and deep dive into quotes about ${tag} on Inverted Comma.`,
         image: `${SITE_URL}/api/og/tag/${encodeURIComponent(tag)}`,
         url: `${SITE_URL}/tag/${encodeURIComponent(tag)}`,
+      }));
+    } catch (err) { next(err); }
+  });
+
+  app.get("/u/:handle", async (req, res, next) => {
+    try {
+      const user = await getUserByHandle(req.params.handle);
+      if (!user) return next();
+      const [favs, cols, submissions] = await Promise.all([
+        getFavorites(user.id),
+        getPublicCollections(user.id),
+        getRuntimeQuotesBySubmitter(user.id),
+      ]);
+      const publishedSubmissions = submissions.filter((s: any) => s.status === "published");
+      const hasBookmarks = user.bookmarksPublic && (user.savedQuoteIds || []).length > 0;
+      const hasContent = favs.length > 0 || cols.length > 0 || publishedSubmissions.length > 0 || hasBookmarks;
+      const displayName = user.anonymous ? "Anonymous" : user.displayName;
+      const html = await renderShell(req.originalUrl);
+      res.send(injectMetaTags(html, {
+        title: `${displayName} (@${user.handle}) — ${SITE_NAME_META}`,
+        description: user.bio || `${displayName}'s favourite quotes and collections on Inverted Comma.`,
+        url: `${SITE_URL}/u/${user.handle}`,
+        noindex: !hasContent,
       }));
     } catch (err) { next(err); }
   });

@@ -1,6 +1,8 @@
 -- Inverted Comma — full schema
 -- Safe to re-run: all statements use IF NOT EXISTS / ON CONFLICT DO NOTHING
 
+CREATE EXTENSION IF NOT EXISTS pg_trgm;
+
 -- ── Users ────────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS users (
   id                  TEXT PRIMARY KEY,
@@ -18,10 +20,12 @@ CREATE TABLE IF NOT EXISTS users (
   anonymous           BOOLEAN NOT NULL DEFAULT false,
   email_verified      BOOLEAN NOT NULL DEFAULT false,
   token_version       INTEGER NOT NULL DEFAULT 0,
+  bookmarks_public    BOOLEAN NOT NULL DEFAULT false,
   created_at          TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 -- Migration for existing databases (idempotent):
 ALTER TABLE users ADD COLUMN IF NOT EXISTS email_verified BOOLEAN NOT NULL DEFAULT false;
+ALTER TABLE users ADD COLUMN IF NOT EXISTS bookmarks_public BOOLEAN NOT NULL DEFAULT false;
 
 -- ── Authors ──────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS authors (
@@ -57,8 +61,13 @@ CREATE TABLE IF NOT EXISTS runtime_quotes (
   enrichment   JSONB,
   likes        INTEGER NOT NULL DEFAULT 0,
   bookmarks    INTEGER NOT NULL DEFAULT 0,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  text_normalized TEXT
 );
+-- Migration for existing databases (idempotent):
+ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS text_normalized TEXT;
+CREATE INDEX IF NOT EXISTS runtime_quotes_text_trgm_idx
+  ON runtime_quotes USING gin (text_normalized gin_trgm_ops);
 
 -- ── Comments ──────────────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS comments (
@@ -107,4 +116,36 @@ CREATE TABLE IF NOT EXISTS anatomies (
   enabled    BOOLEAN NOT NULL DEFAULT true,
   created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- ── Favorites (up to 5 per user, ordered) ────────────────────────────────────
+-- quote_id has no FK — it may reference a runtime_quotes row or a static seed
+-- quote from src/data/quotes.ts (same convention as quote_likes/comments).
+CREATE TABLE IF NOT EXISTS user_favorites (
+  user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  quote_id   TEXT NOT NULL,
+  position   INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (user_id, quote_id)
+);
+CREATE INDEX IF NOT EXISTS user_favorites_user_idx ON user_favorites(user_id, position);
+
+-- ── Collections (user-owned, per-collection is_public — default private) ────
+CREATE TABLE IF NOT EXISTS collections (
+  id          TEXT PRIMARY KEY,
+  user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  name        TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  is_public   BOOLEAN NOT NULL DEFAULT false,
+  position    INTEGER NOT NULL DEFAULT 0,
+  created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS collections_user_idx ON collections(user_id);
+
+CREATE TABLE IF NOT EXISTS collection_quotes (
+  collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+  quote_id      TEXT NOT NULL,
+  position      INTEGER NOT NULL DEFAULT 0,
+  added_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (collection_id, quote_id)
 );

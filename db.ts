@@ -42,6 +42,11 @@ export async function testConnection() {
   }
 }
 
+// Whether pg_trgm was successfully enabled on this DB — findSimilarQuote() falls
+// back to exact-match-only dedup when it's not (older Neon plans/branches may
+// not have the extension available).
+let pgTrgmEnabled = false;
+
 /** Idempotent schema migrations — safe to run on every boot. */
 export async function runMigrations() {
   // Base tables — bootstraps a brand-new (empty) database; no-ops on existing ones.
@@ -197,7 +202,149 @@ export async function runMigrations() {
        CONSTRAINT ai_config_singleton CHECK (id = 1)
      )`
   );
+  // pg_trgm powers fuzzy dedup matching (findSimilarQuote). Not all Neon
+  // branches/plans have it available — degrade to exact-match dedup rather
+  // than failing boot.
+  try {
+    await pool.query("CREATE EXTENSION IF NOT EXISTS pg_trgm");
+    pgTrgmEnabled = true;
+  } catch (e: any) {
+    pgTrgmEnabled = false;
+    console.warn("[db] pg_trgm extension unavailable — dedup will use exact-match only:", e?.message);
+  }
+
+  // Bookmark visibility (account-level, default private) + free-text/quote
+  // favourites (up to 5, ordered) + user-owned collections.
+  await pool.query(
+    "ALTER TABLE users ADD COLUMN IF NOT EXISTS bookmarks_public BOOLEAN NOT NULL DEFAULT false"
+  );
+  await pool.query(`CREATE TABLE IF NOT EXISTS user_favorites (
+    user_id    TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    quote_id   TEXT NOT NULL,
+    position   INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (user_id, quote_id)
+  )`);
+  await pool.query(
+    "CREATE INDEX IF NOT EXISTS user_favorites_user_idx ON user_favorites(user_id, position)"
+  );
+  await pool.query(`CREATE TABLE IF NOT EXISTS collections (
+    id          TEXT PRIMARY KEY,
+    user_id     TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    name        TEXT NOT NULL,
+    description TEXT NOT NULL DEFAULT '',
+    is_public   BOOLEAN NOT NULL DEFAULT false,
+    position    INTEGER NOT NULL DEFAULT 0,
+    created_at  TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await pool.query(
+    "CREATE INDEX IF NOT EXISTS collections_user_idx ON collections(user_id)"
+  );
+  await pool.query(`CREATE TABLE IF NOT EXISTS collection_quotes (
+    collection_id TEXT NOT NULL REFERENCES collections(id) ON DELETE CASCADE,
+    quote_id      TEXT NOT NULL,
+    position      INTEGER NOT NULL DEFAULT 0,
+    added_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
+    PRIMARY KEY (collection_id, quote_id)
+  )`);
+
+  // Dedup support for free-text favourites and submissions.
+  await pool.query(
+    "ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS text_normalized TEXT"
+  );
+  if (pgTrgmEnabled) {
+    await pool.query(
+      "CREATE INDEX IF NOT EXISTS runtime_quotes_text_trgm_idx ON runtime_quotes USING gin (text_normalized gin_trgm_ops)"
+    );
+  }
+  await backfillTextNormalized();
+
   console.log("[db] Migrations applied ✓");
+}
+
+// Backfills text_normalized for rows written before this column existed. Uses
+// the same normalizeQuoteText() as the insert/update path so backfilled and
+// newly-written rows are always comparable.
+async function backfillTextNormalized() {
+  const { rows } = await pool.query<{ id: string; text: string }>(
+    "SELECT id, text FROM runtime_quotes WHERE text_normalized IS NULL"
+  );
+  if (!rows.length) return;
+  const BATCH = 500;
+  for (let i = 0; i < rows.length; i += BATCH) {
+    const chunk = rows.slice(i, i + BATCH);
+    await pool.query(
+      `UPDATE runtime_quotes AS rq SET text_normalized = data.norm
+       FROM (SELECT unnest($1::text[]) AS id, unnest($2::text[]) AS norm) AS data
+       WHERE rq.id = data.id`,
+      [chunk.map(r => r.id), chunk.map(r => normalizeQuoteText(r.text))]
+    );
+  }
+  console.log(`[db] Backfilled text_normalized for ${rows.length} runtime_quotes`);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// DEDUP — shared by quote submissions and free-text favourites
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** lowercase, decompose + strip diacritics/smart punctuation, collapse whitespace */
+export function normalizeQuoteText(s: string): string {
+  return s
+    .normalize("NFKD")
+    .replace(/\p{M}/gu, "")                    // combining diacritics (post-NFKD)
+    .toLowerCase()
+    .replace(/[‘’‚‛′]/g, "'")   // smart single quotes/prime
+    .replace(/[“”„‟″]/g, '"')   // smart double quotes
+    .replace(/[–—]/g, "-")                     // en/em dash
+    .replace(/…/g, "...")                           // ellipsis char
+    .replace(/[^a-z0-9\s]/g, "")                         // remaining punctuation
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+export interface SimilarQuoteMatch {
+  id: string;
+  slug: string;
+  text: string;
+  author: string;
+  status: string;
+  similarity?: number;
+}
+
+// 1. exact match on text_normalized. 2. otherwise, pg_trgm similarity > 0.85
+// (best match, published rows preferred over pending/rejected on ties). Falls
+// back to exact-match-only when pg_trgm isn't available on this DB.
+// Threshold 0.85 is a starting point — tune against real data before shipping.
+const SIMILARITY_THRESHOLD = 0.85;
+
+export async function findSimilarQuote(text: string): Promise<SimilarQuoteMatch | null> {
+  const normalized = normalizeQuoteText(text);
+  if (!normalized) return null;
+
+  const exact = await pool.query<SimilarQuoteMatch>(
+    `SELECT id, slug, text, author, status FROM runtime_quotes
+     WHERE text_normalized = $1
+     ORDER BY (status = 'published') DESC, created_at ASC
+     LIMIT 1`,
+    [normalized]
+  );
+  if (exact.rows[0]) return exact.rows[0];
+
+  if (!pgTrgmEnabled) return null;
+  try {
+    const { rows } = await pool.query<SimilarQuoteMatch>(
+      `SELECT id, slug, text, author, status, similarity(text_normalized, $1) AS similarity
+       FROM runtime_quotes
+       WHERE text_normalized % $1 AND similarity(text_normalized, $1) > $2
+       ORDER BY (status = 'published') DESC, similarity DESC
+       LIMIT 1`,
+      [normalized, SIMILARITY_THRESHOLD]
+    );
+    return rows[0] ?? null;
+  } catch (e: any) {
+    console.error("[dedup] pg_trgm similarity query failed, treating as no match:", e?.message);
+    return null;
+  }
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -220,6 +367,7 @@ export interface DbUser {
   anonymous: boolean;
   email_verified: boolean;
   token_version: number;
+  bookmarks_public: boolean;
   created_at: string;
 }
 
@@ -241,6 +389,7 @@ export function rowToUser(r: DbUser) {
     anonymous: r.anonymous ?? false,
     emailVerified: r.email_verified ?? false,
     tokenVersion: r.token_version ?? 0,
+    bookmarksPublic: r.bookmarks_public ?? false,
     createdAt: r.created_at,
   };
 }
@@ -295,6 +444,7 @@ export async function updateUser(id: string, fields: Partial<{
   anonymous: boolean; interests: string[]; isSubscribed: boolean;
   emailVerified: boolean;
   role: string; savedQuoteIds: string[]; tokenVersion: number;
+  bookmarksPublic: boolean;
 }>) {
   const sets: string[] = [];
   const vals: any[] = [];
@@ -312,6 +462,7 @@ export async function updateUser(id: string, fields: Partial<{
   if (fields.role          !== undefined) { sets.push(`role=$${i++}`);                vals.push(fields.role); }
   if (fields.savedQuoteIds !== undefined) { sets.push(`saved_quote_ids=$${i++}`);     vals.push(fields.savedQuoteIds); }
   if (fields.tokenVersion  !== undefined) { sets.push(`token_version=$${i++}`);       vals.push(fields.tokenVersion); }
+  if (fields.bookmarksPublic !== undefined) { sets.push(`bookmarks_public=$${i++}`);  vals.push(fields.bookmarksPublic); }
   if (sets.length === 0) return getUserById(id);
   vals.push(id);
   const { rows } = await pool.query<DbUser>(
@@ -330,6 +481,17 @@ export async function toggleBookmark(userId: string, quoteId: string) {
   const ids = user.savedQuoteIds ?? [];
   const next = ids.includes(quoteId) ? ids.filter(x => x !== quoteId) : [...ids, quoteId];
   return updateUser(userId, { savedQuoteIds: next });
+}
+
+// Single atomic UPDATE (dedup via DISTINCT unnest, same pattern as the tag-merge
+// in bulkEditRuntimeQuotes) — avoids a read-modify-write race with concurrent submits.
+export async function addSubmittedQuoteId(userId: string, quoteId: string): Promise<void> {
+  await pool.query(
+    `UPDATE users SET submitted_quote_ids =
+       (SELECT ARRAY(SELECT DISTINCT unnest(submitted_quote_ids || ARRAY[$2]::text[])))
+     WHERE id=$1`,
+    [userId, quoteId]
+  );
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -537,11 +699,40 @@ export async function getRuntimeQuoteStatusCounts(): Promise<Record<string, numb
   return out;
 }
 
+// Abuse guard for the public submit endpoint — caps submissions per user per day.
+export async function countUserSubmissionsSince(userId: string, since: Date): Promise<number> {
+  const { rows } = await pool.query<{ count: string }>(
+    "SELECT COUNT(*) FROM runtime_quotes WHERE submitted_by=$1 AND created_at >= $2",
+    [userId, since]
+  );
+  return parseInt(rows[0].count, 10) || 0;
+}
+
+// ALL statuses (incl. pending/rejected) — the owner's own /me submissions list.
+// The public profile filters this down to published-only itself.
+export async function getRuntimeQuotesBySubmitter(userId: string) {
+  const { rows } = await pool.query(
+    `SELECT ${LIST_COLS} FROM runtime_quotes WHERE submitted_by=$1 ORDER BY created_at DESC`,
+    [userId]
+  );
+  return rows.map((r: any) => ({ ...r, tags: r.tags ?? [] }));
+}
+
 export async function getRuntimeQuoteBySlug(slug: string) {
   const { rows } = await pool.query(
     "SELECT * FROM runtime_quotes WHERE slug=$1 OR id=$1", [slug]
   );
   return rows[0] ?? null;
+}
+
+// ANY status — used to resolve favourites/collection entries, which may point
+// at a user's own pending quote as well as published ones.
+export async function getRuntimeQuotesByIds(ids: string[]) {
+  if (!ids.length) return [];
+  const { rows } = await pool.query(
+    `SELECT ${LIST_COLS} FROM runtime_quotes WHERE id = ANY($1::text[])`, [ids]
+  );
+  return rows.map((r: any) => ({ ...r, tags: r.tags ?? [] }));
 }
 
 // Fetch ONLY the enrichment JSONB for one quote. The insights endpoint is the
@@ -557,11 +748,12 @@ export async function getRuntimeQuoteEnrichment(idOrSlug: string) {
 export async function createRuntimeQuote(q: any) {
   const { rows } = await pool.query(
     `INSERT INTO runtime_quotes
-     (id, slug, text, author, source, source_url, year, category, context, tags, source_type, status, submitted_by)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING *`,
+     (id, slug, text, author, source, source_url, year, category, context, tags, source_type, status, submitted_by, text_normalized)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
     [q.id, q.slug, q.text, q.author, q.source ?? null, q.sourceUrl ?? null,
      q.year ?? null, q.category ?? null, q.context ?? null,
-     q.tags ?? [], q.sourceType ?? "book", q.status ?? "pending", q.submittedBy ?? null]
+     q.tags ?? [], q.sourceType ?? "book", q.status ?? "pending", q.submittedBy ?? null,
+     normalizeQuoteText(q.text)]
   );
   invalidateRuntimeQuotesCache();
   return rows[0];
@@ -580,6 +772,7 @@ export async function updateRuntimeQuote(id: string, fields: any) {
   for (const [k, col] of Object.entries(map)) {
     if (fields[k] !== undefined) { sets.push(`${col}=$${i++}`); vals.push(fields[k]); }
   }
+  if (fields.text !== undefined) { sets.push(`text_normalized=$${i++}`); vals.push(normalizeQuoteText(fields.text)); }
   if (!sets.length) return getRuntimeQuoteBySlug(id);
   vals.push(id);
   const { rows } = await pool.query(
@@ -941,4 +1134,163 @@ export async function listSocialContent() {
 export async function deleteSocialContent(quoteId: string): Promise<boolean> {
   const { rowCount } = await pool.query("DELETE FROM social_content WHERE quote_id=$1", [quoteId]);
   return (rowCount ?? 0) > 0;
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// FAVORITES (up to 5 per user, ordered — quote_id may point at a runtime_quotes
+// row or a static seed quote from src/data/quotes.ts, so deliberately no FK)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface DbFavorite {
+  user_id: string;
+  quote_id: string;
+  position: number;
+  created_at: string;
+}
+
+export async function getFavorites(userId: string): Promise<DbFavorite[]> {
+  const { rows } = await pool.query<DbFavorite>(
+    "SELECT * FROM user_favorites WHERE user_id=$1 ORDER BY position ASC", [userId]
+  );
+  return rows;
+}
+
+// Replaces the user's full favourites list — quoteIds order becomes position
+// order. Used for add/remove/reorder alike so there's one source of truth for
+// list shape; callers enforce the max-of-5 before calling this.
+export async function setFavorites(userId: string, quoteIds: string[]): Promise<DbFavorite[]> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query("DELETE FROM user_favorites WHERE user_id=$1", [userId]);
+    for (let i = 0; i < quoteIds.length; i++) {
+      await client.query(
+        "INSERT INTO user_favorites (user_id, quote_id, position) VALUES ($1,$2,$3)",
+        [userId, quoteIds[i], i]
+      );
+    }
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+  return getFavorites(userId);
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// COLLECTIONS (user-owned, per-collection is_public — default private)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface DbCollection {
+  id: string;
+  user_id: string;
+  name: string;
+  description: string;
+  is_public: boolean;
+  position: number;
+  created_at: string;
+  quote_ids: string[];
+}
+
+// Every consumer needs quote membership to render a collection, so quote_ids
+// is aggregated in-query (one round trip) rather than N+1'd per collection.
+const COLLECTION_QUOTE_IDS_SUBQUERY = `COALESCE(
+  (SELECT array_agg(cq.quote_id ORDER BY cq.position) FROM collection_quotes cq WHERE cq.collection_id = c.id),
+  '{}'
+) AS quote_ids`;
+
+export async function getCollections(userId: string): Promise<DbCollection[]> {
+  const { rows } = await pool.query<DbCollection>(
+    `SELECT c.*, ${COLLECTION_QUOTE_IDS_SUBQUERY} FROM collections c
+     WHERE c.user_id=$1 ORDER BY c.position ASC, c.created_at ASC`,
+    [userId]
+  );
+  return rows;
+}
+
+export async function getPublicCollections(userId: string): Promise<DbCollection[]> {
+  const { rows } = await pool.query<DbCollection>(
+    `SELECT c.*, ${COLLECTION_QUOTE_IDS_SUBQUERY} FROM collections c
+     WHERE c.user_id=$1 AND c.is_public=true ORDER BY c.position ASC, c.created_at ASC`,
+    [userId]
+  );
+  return rows;
+}
+
+export async function createCollection(c: {
+  id: string; userId: string; name: string; description?: string;
+  isPublic?: boolean; position?: number;
+}): Promise<DbCollection> {
+  const { rows } = await pool.query<Omit<DbCollection, "quote_ids">>(
+    `INSERT INTO collections (id, user_id, name, description, is_public, position)
+     VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+    [c.id, c.userId, c.name, c.description ?? "", c.isPublic ?? false, c.position ?? 0]
+  );
+  return { ...rows[0], quote_ids: [] }; // brand new — can't have quotes yet
+}
+
+// Scoped by userId — doubles as the ownership check callers need before
+// mutating a collection's quotes.
+export async function getCollectionById(id: string, userId: string): Promise<DbCollection | null> {
+  const { rows } = await pool.query<DbCollection>(
+    `SELECT c.*, ${COLLECTION_QUOTE_IDS_SUBQUERY} FROM collections c WHERE c.id=$1 AND c.user_id=$2`,
+    [id, userId]
+  );
+  return rows[0] ?? null;
+}
+
+// Unscoped by owner, but requires is_public=true — for the public profile's
+// lazy per-collection quote fetch.
+export async function getPublicCollectionById(id: string): Promise<DbCollection | null> {
+  const { rows } = await pool.query<DbCollection>(
+    `SELECT c.*, ${COLLECTION_QUOTE_IDS_SUBQUERY} FROM collections c WHERE c.id=$1 AND c.is_public=true`,
+    [id]
+  );
+  return rows[0] ?? null;
+}
+
+export async function updateCollection(id: string, userId: string, fields: Partial<{
+  name: string; description: string; isPublic: boolean; position: number;
+}>): Promise<DbCollection | null> {
+  const sets: string[] = [];
+  const vals: any[] = [];
+  let i = 1;
+  if (fields.name        !== undefined) { sets.push(`name=$${i++}`);        vals.push(fields.name); }
+  if (fields.description !== undefined) { sets.push(`description=$${i++}`); vals.push(fields.description); }
+  if (fields.isPublic    !== undefined) { sets.push(`is_public=$${i++}`);   vals.push(fields.isPublic); }
+  if (fields.position    !== undefined) { sets.push(`position=$${i++}`);    vals.push(fields.position); }
+  if (sets.length) {
+    vals.push(id, userId);
+    await pool.query(
+      `UPDATE collections SET ${sets.join(", ")} WHERE id=$${i++} AND user_id=$${i}`, vals
+    );
+  }
+  return getCollectionById(id, userId);
+}
+
+export async function deleteCollection(id: string, userId: string): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    "DELETE FROM collections WHERE id=$1 AND user_id=$2", [id, userId]
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+export async function addQuoteToCollection(collectionId: string, quoteId: string): Promise<void> {
+  const { rows } = await pool.query<{ max: number | null }>(
+    "SELECT MAX(position) AS max FROM collection_quotes WHERE collection_id=$1", [collectionId]
+  );
+  const nextPosition = (rows[0]?.max ?? -1) + 1;
+  await pool.query(
+    `INSERT INTO collection_quotes (collection_id, quote_id, position)
+     VALUES ($1,$2,$3) ON CONFLICT (collection_id, quote_id) DO NOTHING`,
+    [collectionId, quoteId, nextPosition]
+  );
+}
+
+export async function removeQuoteFromCollection(collectionId: string, quoteId: string): Promise<void> {
+  await pool.query(
+    "DELETE FROM collection_quotes WHERE collection_id=$1 AND quote_id=$2", [collectionId, quoteId]
+  );
 }
