@@ -92,11 +92,14 @@ app.use(helmet({
       defaultSrc:     ["'self'"],
       // Google Identity Services: script + iframe + xhr + button styles
       // Cloudflare Turnstile: bot/spam protection on forms
-      scriptSrc:      ["'self'", "'unsafe-inline'", "https://accounts.google.com", "https://challenges.cloudflare.com"],
+      // Google Analytics (gtag.js): script from googletagmanager, hits sent to
+      // google-analytics — the regional subdomains (region1.google-analytics.com
+      // etc.) are why those two entries are wildcarded.
+      scriptSrc:      ["'self'", "'unsafe-inline'", "https://accounts.google.com", "https://challenges.cloudflare.com", "https://www.googletagmanager.com"],
       styleSrc:       ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com", "https://accounts.google.com"],
       fontSrc:        ["'self'", "https://fonts.gstatic.com", "data:"],
       imgSrc:         ["'self'", "data:", "https:"],
-      connectSrc:     ["'self'", "https://generativelanguage.googleapis.com", "https://accounts.google.com", "https://challenges.cloudflare.com"],
+      connectSrc:     ["'self'", "https://generativelanguage.googleapis.com", "https://accounts.google.com", "https://challenges.cloudflare.com", "https://www.googletagmanager.com", "https://www.google-analytics.com", "https://*.google-analytics.com", "https://*.analytics.google.com"],
       frameSrc:       ["'self'", "https://accounts.google.com", "https://challenges.cloudflare.com"],
       objectSrc:      ["'none'"],
       upgradeInsecureRequests: [],
