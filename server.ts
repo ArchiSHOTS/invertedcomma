@@ -2565,6 +2565,113 @@ function escapeHtml(str: string): string {
   ));
 }
 
+// ── robots.txt + sitemap ─────────────────────────────────────────────────────
+// Both are built from the in-memory published snapshot, never from Neon, so a
+// crawler hammering these costs no database egress.
+//
+// Deliberately NOT listed: /u/:handle. Profiles with public content are still
+// indexable (and linked from the content itself); an empty one already serves
+// noindex. Enumerating every user handle in a machine-readable file is a
+// privacy call that shouldn't be made by default.
+
+// Well under the 50,000-URL spec limit, leaving headroom for further imports.
+const SITEMAP_CHUNK = 25_000;
+const SITEMAP_CACHE_TTL_MS = 3_600_000;
+
+const STATIC_SITEMAP_PATHS = ["/", "/explore", "/about", "/terms", "/privacy"];
+
+let sitemapCache: { xml: Map<string, string>; expiresAt: number } | null = null;
+
+function urlSet(locs: string[]): string {
+  return `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+    locs.map(l => `  <url><loc>${escapeHtml(l)}</loc></url>`).join("\n") +
+    `\n</urlset>\n`;
+}
+
+// Builds every sitemap file in one pass over the snapshot and memoises them
+// together — a crawler fetches the index then each child in quick succession,
+// so building them individually would re-walk 7k+ quotes per request.
+async function buildSitemaps(): Promise<Map<string, string>> {
+  if (sitemapCache && sitemapCache.expiresAt >= Date.now()) return sitemapCache.xml;
+
+  const quotes = await getPublishedSnapshot();
+  const tags   = await getPublishedTagsIndex();
+
+  const files = new Map<string, string>();
+
+  files.set("/sitemap-pages.xml", urlSet(STATIC_SITEMAP_PATHS.map(p => `${SITE_URL}${p}`)));
+
+  const quoteChunks: string[][] = [];
+  for (let i = 0; i < quotes.length; i += SITEMAP_CHUNK) {
+    quoteChunks.push(
+      quotes.slice(i, i + SITEMAP_CHUNK)
+        .map(q => `${SITE_URL}/q/${encodeURIComponent(q.slug)}`)
+    );
+  }
+  // Always emit at least one quotes file so the index never points at nothing.
+  if (!quoteChunks.length) quoteChunks.push([]);
+  quoteChunks.forEach((chunk, i) => files.set(`/sitemap-quotes-${i}.xml`, urlSet(chunk)));
+
+  const authorSlugs = Array.from(new Set(quotes.map(q => authorSlug(q.author)))).filter(Boolean);
+  files.set("/sitemap-authors.xml", urlSet(authorSlugs.map(s => `${SITE_URL}/author/${encodeURIComponent(s)}`)));
+
+  files.set("/sitemap-tags.xml", urlSet(tags.map(t => `${SITE_URL}/tag/${encodeURIComponent(t.name)}`)));
+
+  const childPaths = [
+    "/sitemap-pages.xml",
+    ...quoteChunks.map((_, i) => `/sitemap-quotes-${i}.xml`),
+    "/sitemap-authors.xml",
+    "/sitemap-tags.xml",
+  ];
+  files.set("/sitemap.xml",
+    `<?xml version="1.0" encoding="UTF-8"?>\n` +
+    `<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
+    childPaths.map(p => `  <sitemap><loc>${escapeHtml(SITE_URL + p)}</loc></sitemap>`).join("\n") +
+    `\n</sitemapindex>\n`
+  );
+
+  sitemapCache = { xml: files, expiresAt: Date.now() + SITEMAP_CACHE_TTL_MS };
+  return files;
+}
+
+app.get(/^\/sitemap(?:-[a-z]+(?:-\d+)?)?\.xml$/, async (req, res) => {
+  try {
+    const files = await buildSitemaps();
+    const xml = files.get(req.path);
+    if (!xml) return res.status(404).type("text/plain").send("Not found");
+    res.type("application/xml");
+    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.send(xml);
+  } catch (e: any) {
+    console.error("[sitemap] build failed:", e?.message);
+    res.status(500).type("text/plain").send("Sitemap unavailable");
+  }
+});
+
+app.get("/robots.txt", (_req, res) => {
+  res.type("text/plain");
+  res.setHeader("Cache-Control", "public, max-age=86400");
+  res.send([
+    "User-agent: *",
+    "Allow: /",
+    "",
+    "# Private / authenticated areas — nothing here is useful to a crawler.",
+    "Disallow: /control",
+    "Disallow: /me",
+    "Disallow: /auth/",
+    "Disallow: /unsubscribe",
+    "",
+    "# JSON endpoints waste crawl budget, but /api/og/* must stay reachable —",
+    "# social crawlers fetch preview images from there. The longer Allow wins.",
+    "Disallow: /api/",
+    "Allow: /api/og/",
+    "",
+    `Sitemap: ${SITE_URL}/sitemap.xml`,
+    "",
+  ].join("\n"));
+});
+
 interface MetaTags {
   title: string;
   description?: string;

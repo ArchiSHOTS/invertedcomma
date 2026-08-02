@@ -70,6 +70,20 @@ tables consistent with that convention.
 `pg_trgm` is unavailable the helper falls back to exact-match only rather than
 failing to boot.
 
+**Crawler-facing routes are generated, not static.** `/robots.txt` and
+`/sitemap.xml` are Express routes built from the published snapshot, so crawling
+them costs no Neon egress. `/sitemap.xml` is a sitemap index pointing at
+`sitemap-pages`, `sitemap-quotes-N`, `sitemap-authors` and `sitemap-tags`; quotes
+are chunked at 25,000 URLs per file to stay under the 50,000 spec limit as the
+corpus grows. Both use `SITE_URL` for absolute URLs, and the sitemap is only as
+fresh as the snapshot it's built from.
+
+User profiles are deliberately absent from the sitemap — a profile with public
+content is still indexable and linked from its content, an empty one serves
+`noindex`, and enumerating every handle in a machine-readable file isn't a
+default worth taking. `robots.txt` disallows `/api/` but re-allows `/api/og/`,
+which social crawlers need for preview images.
+
 ## User profiles
 
 Signed-in users get a dashboard at `/me` and a public profile at `/u/:handle`.
