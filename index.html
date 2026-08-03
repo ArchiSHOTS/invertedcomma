@@ -7,19 +7,9 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <title>Inverted Comma — Curated Quotes & Dialectics</title>
 
-    <!-- Google tag (gtag.js). The config call is gated to the live domain so
-         local dev and preview deploys don't send hits to the property — gtag.js
-         sends nothing until config() runs. See the CSP in server.ts, which must
-         allow googletagmanager.com / google-analytics.com for this to work. -->
-    <script async src="https://www.googletagmanager.com/gtag/js?id=G-WGPPWF1L88"></script>
-    <script>
-      window.dataLayer = window.dataLayer || [];
-      function gtag(){dataLayer.push(arguments);}
-      gtag('js', new Date());
-      if (location.hostname === 'invertedcomma.com' || location.hostname === 'www.invertedcomma.com') {
-        gtag('config', 'G-WGPPWF1L88');
-      }
-    </script>
+    <!-- Google Analytics is deliberately NOT loaded here. It's injected from
+         src/lib/consent.ts only after the visitor accepts, so declining means
+         the tag never loads and no analytics cookies are set. -->
   </head>
   <body>
     <div id="root"></div>

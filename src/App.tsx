@@ -32,6 +32,7 @@ import AboutPage from "./pages/AboutPage";
 import TermsPage from "./pages/TermsPage";
 import PrivacyPage from "./pages/PrivacyPage";
 import { UserProvider, useUser } from "./context/UserContext";
+import CookieConsent from "./components/CookieConsent";
 
 // ── BottomNav — mobile only ────────────────────────────────────────────────
 function MobileNav({
@@ -400,6 +401,7 @@ export default function App() {
           <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="*" element={<HomePage />} />
         </Routes>
+        <CookieConsent />
       </BrowserRouter>
     </UserProvider>
   );

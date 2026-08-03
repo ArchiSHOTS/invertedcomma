@@ -3,6 +3,7 @@ import { Link } from "react-router-dom";
 import { Send, Check, Instagram } from "lucide-react";
 import Logo from "./Logo";
 import { useTurnstile } from "./TurnstileWidget";
+import { OPEN_CONSENT_EVENT } from "../lib/consent";
 
 // X (Twitter) — lucide's Twitter glyph is the old bird; use the current X mark.
 const XIcon = (props: React.SVGProps<SVGSVGElement>) => (
@@ -167,6 +168,12 @@ export default function SiteFooter() {
             <Link to="/about"   className="hover:text-white transition-colors">About</Link>
             <Link to="/terms"   className="hover:text-white transition-colors">Terms of use</Link>
             <Link to="/privacy" className="hover:text-white transition-colors">Privacy policy</Link>
+            <button
+              onClick={() => window.dispatchEvent(new CustomEvent(OPEN_CONSENT_EVENT))}
+              className="text-left hover:text-white transition-colors"
+            >
+              Cookie settings
+            </button>
           </div>
         </div>
 
