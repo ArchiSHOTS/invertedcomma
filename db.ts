@@ -257,6 +257,38 @@ export async function runMigrations() {
     updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
   )`);
 
+  // Monetisation. An ad is either generic (placement set, no ad_placement_quotes
+  // rows) or quote-targeted (rows present, placement empty) — one table for both.
+  await pool.query(`CREATE TABLE IF NOT EXISTS ad_placements (
+    id            TEXT PRIMARY KEY,
+    type          TEXT NOT NULL,
+    status        TEXT NOT NULL DEFAULT 'draft',
+    label         TEXT NOT NULL DEFAULT '',
+    sponsor_name  TEXT NOT NULL DEFAULT '',
+    sponsor_url   TEXT NOT NULL DEFAULT '',
+    sponsor_label TEXT NOT NULL DEFAULT '',
+    headline      TEXT NOT NULL DEFAULT '',
+    body          TEXT NOT NULL DEFAULT '',
+    cta_text      TEXT NOT NULL DEFAULT '',
+    image_url     TEXT NOT NULL DEFAULT '',
+    placement     TEXT NOT NULL DEFAULT '',
+    start_date    DATE,
+    end_date      DATE,
+    impressions   INTEGER NOT NULL DEFAULT 0,
+    clicks        INTEGER NOT NULL DEFAULT 0,
+    notes         TEXT NOT NULL DEFAULT '',
+    created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  // No FK on quote_id — may reference a seed quote or a runtime_quotes row.
+  await pool.query(`CREATE TABLE IF NOT EXISTS ad_placement_quotes (
+    ad_id    TEXT NOT NULL REFERENCES ad_placements(id) ON DELETE CASCADE,
+    quote_id TEXT NOT NULL,
+    PRIMARY KEY (ad_id, quote_id)
+  )`);
+  await pool.query(
+    "CREATE INDEX IF NOT EXISTS ad_placement_quotes_quote_idx ON ad_placement_quotes(quote_id)"
+  );
+
   // Dedup support for free-text favourites and submissions.
   await pool.query(
     "ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS text_normalized TEXT"
@@ -1334,6 +1366,168 @@ export interface TopViewedRow {
 // LEFT JOIN so rows whose quote_id belongs to a static seed quote still come
 // back (with null quote columns) — the caller fills those in from the seed
 // array, which lives outside the database.
+// ─────────────────────────────────────────────────────────────────────────────
+// AD PLACEMENTS (monetisation)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface DbAdPlacement {
+  id: string;
+  type: string;
+  status: string;
+  label: string;
+  sponsor_name: string;
+  sponsor_url: string;
+  sponsor_label: string;
+  headline: string;
+  body: string;
+  cta_text: string;
+  image_url: string;
+  placement: string;
+  start_date: string | null;
+  end_date: string | null;
+  impressions: number;
+  clicks: number;
+  notes: string;
+  created_at: string;
+  quote_ids: string[];
+}
+
+// Aggregated in-query so a list of ads costs one round trip, not one per ad.
+const AD_QUOTE_IDS_SUBQUERY = `COALESCE(
+  (SELECT array_agg(apq.quote_id) FROM ad_placement_quotes apq WHERE apq.ad_id = a.id),
+  '{}'
+) AS quote_ids`;
+
+export async function getAdPlacements(): Promise<DbAdPlacement[]> {
+  const { rows } = await pool.query<DbAdPlacement>(
+    `SELECT a.*, ${AD_QUOTE_IDS_SUBQUERY} FROM ad_placements a ORDER BY a.created_at DESC`
+  );
+  return rows;
+}
+
+export async function getAdPlacementById(id: string): Promise<DbAdPlacement | null> {
+  const { rows } = await pool.query<DbAdPlacement>(
+    `SELECT a.*, ${AD_QUOTE_IDS_SUBQUERY} FROM ad_placements a WHERE a.id=$1`, [id]
+  );
+  return rows[0] ?? null;
+}
+
+export interface AdPlacementInput {
+  type: string; status?: string; label?: string;
+  sponsorName?: string; sponsorUrl?: string; sponsorLabel?: string;
+  headline?: string; body?: string; ctaText?: string; imageUrl?: string;
+  placement?: string; startDate?: string | null; endDate?: string | null; notes?: string;
+}
+
+const AD_COLUMNS = [
+  "type", "status", "label", "sponsor_name", "sponsor_url", "sponsor_label",
+  "headline", "body", "cta_text", "image_url", "placement",
+  "start_date", "end_date", "notes",
+] as const;
+
+function adValues(a: AdPlacementInput) {
+  return [
+    a.type, a.status ?? "draft", a.label ?? "",
+    a.sponsorName ?? "", a.sponsorUrl ?? "", a.sponsorLabel ?? "",
+    a.headline ?? "", a.body ?? "", a.ctaText ?? "", a.imageUrl ?? "",
+    a.placement ?? "", a.startDate || null, a.endDate || null, a.notes ?? "",
+  ];
+}
+
+// quoteIds is replaced wholesale rather than diffed — the set is small and a
+// delete+insert inside one transaction is easier to reason about than a diff.
+async function replaceAdQuotes(client: pg.PoolClient, adId: string, quoteIds: string[]) {
+  await client.query("DELETE FROM ad_placement_quotes WHERE ad_id=$1", [adId]);
+  for (const quoteId of quoteIds) {
+    await client.query(
+      "INSERT INTO ad_placement_quotes (ad_id, quote_id) VALUES ($1,$2) ON CONFLICT DO NOTHING",
+      [adId, quoteId]
+    );
+  }
+}
+
+export async function createAdPlacement(
+  id: string, input: AdPlacementInput, quoteIds: string[] = []
+): Promise<DbAdPlacement> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    await client.query(
+      `INSERT INTO ad_placements (id, ${AD_COLUMNS.join(", ")})
+       VALUES ($1, ${AD_COLUMNS.map((_, i) => `$${i + 2}`).join(", ")})`,
+      [id, ...adValues(input)]
+    );
+    await replaceAdQuotes(client, id, quoteIds);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+  return (await getAdPlacementById(id))!;
+}
+
+export async function updateAdPlacement(
+  id: string, input: AdPlacementInput, quoteIds?: string[]
+): Promise<DbAdPlacement | null> {
+  const client = await pool.connect();
+  try {
+    await client.query("BEGIN");
+    const { rowCount } = await client.query(
+      `UPDATE ad_placements SET ${AD_COLUMNS.map((c, i) => `${c}=$${i + 2}`).join(", ")} WHERE id=$1`,
+      [id, ...adValues(input)]
+    );
+    if (!rowCount) { await client.query("ROLLBACK"); return null; }
+    if (quoteIds) await replaceAdQuotes(client, id, quoteIds);
+    await client.query("COMMIT");
+  } catch (e) {
+    await client.query("ROLLBACK");
+    throw e;
+  } finally {
+    client.release();
+  }
+  return getAdPlacementById(id);
+}
+
+export async function deleteAdPlacement(id: string): Promise<boolean> {
+  const { rowCount } = await pool.query("DELETE FROM ad_placements WHERE id=$1", [id]);
+  return (rowCount ?? 0) > 0;
+}
+
+/**
+ * The active ad targeting a given quote, if any. Null start/end dates mean
+ * unbounded on that side. Newest wins so only one ad ever renders per quote.
+ */
+export async function getActiveAdForQuote(quoteId: string): Promise<DbAdPlacement | null> {
+  const { rows } = await pool.query<DbAdPlacement>(
+    `SELECT a.*, ${AD_QUOTE_IDS_SUBQUERY} FROM ad_placements a
+       JOIN ad_placement_quotes apq ON apq.ad_id = a.id
+      WHERE apq.quote_id = $1
+        AND a.status = 'active'
+        AND (a.start_date IS NULL OR a.start_date <= CURRENT_DATE)
+        AND (a.end_date   IS NULL OR a.end_date   >= CURRENT_DATE)
+      ORDER BY a.created_at DESC
+      LIMIT 1`,
+    [quoteId]
+  );
+  return rows[0] ?? null;
+}
+
+/** Fire-and-forget from the request path, same as quote view counting. */
+export async function incrementAdImpression(adId: string): Promise<void> {
+  await pool.query("UPDATE ad_placements SET impressions = impressions + 1 WHERE id=$1", [adId]);
+}
+
+/** Returns the destination url so the click handler can redirect. */
+export async function recordAdClick(adId: string): Promise<string | null> {
+  const { rows } = await pool.query<{ sponsor_url: string }>(
+    "UPDATE ad_placements SET clicks = clicks + 1 WHERE id=$1 RETURNING sponsor_url",
+    [adId]
+  );
+  return rows[0]?.sponsor_url || null;
+}
+
 export async function getTopViewedQuotes(limit = 50): Promise<TopViewedRow[]> {
   const { rows } = await pool.query<TopViewedRow>(
     `SELECT v.quote_id, v.view_count, v.updated_at,

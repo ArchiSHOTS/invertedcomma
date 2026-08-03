@@ -44,10 +44,33 @@ export interface Quote {
   submittedBy?: string;    // userId or "admin"
   submittedAt?: string;    // ISO date string
   status?: "published" | "pending" | "rejected";
-  // Revenue
-  sponsored?: boolean;
-  sponsorLabel?: string;
-  sponsorUrl?: string;
+}
+
+// ── Monetisation ──────────────────────────────────────────────────────────────
+export type AdType = "sponsored_card" | "banner" | "affiliate" | "newsletter_ad";
+export type AdStatus = "active" | "paused" | "draft";
+
+/** An ad placement. Either generic (`placement` set) or quote-targeted (`quoteIds`). */
+export interface SponsorAd {
+  id: string;
+  type: AdType;
+  status: AdStatus;
+  label: string;
+  sponsorName: string;
+  sponsorUrl: string;
+  sponsorLabel: string;
+  headline: string;
+  body: string;
+  ctaText: string;
+  imageUrl: string;
+  placement: string;
+  startDate: string;
+  endDate: string;
+  impressions: number;
+  clicks: number;
+  notes: string;
+  createdAt?: string;
+  quoteIds: string[];
 }
 
 // ── Anatomy (admin-curated deep context per quote) ────────────────────────────

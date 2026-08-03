@@ -63,38 +63,9 @@ export default function QuoteCard({
   const [showFolderMenu, setShowFolderMenu] = useState(false);
   const [copiedShare, setCopiedShare] = useState(false);
 
-  // ── Sponsored variant ──────────────────────────────────────────────────────
-  if (quote.sponsored) {
-    return (
-      <div className="relative bg-amber-50 border border-amber-200 rounded-2xl p-6 flex flex-col gap-3 w-full">
-        <div className="flex items-center justify-between">
-          <span className="text-[9px] font-bold uppercase tracking-widest text-amber-700 bg-amber-100 px-2.5 py-1 rounded-full">
-            Sponsored
-          </span>
-          {quote.sponsorLabel && (
-            <span className="text-[9px] text-amber-500 font-mono">{quote.sponsorLabel}</span>
-          )}
-        </div>
-        <blockquote className="font-serif italic text-lg leading-snug text-stone-800">
-          &ldquo;{quote.text}&rdquo;
-        </blockquote>
-        <cite className="text-xs font-bold uppercase tracking-wider text-stone-500 not-italic">
-          — <AuthorLink name={quote.author} />
-        </cite>
-        {quote.sponsorUrl && (
-          <a
-            href={quote.sponsorUrl}
-            target="_blank"
-            rel="noopener noreferrer sponsored"
-            className="mt-auto inline-flex items-center gap-1.5 text-xs font-medium text-amber-700 hover:underline"
-          >
-            <ExternalLink className="w-3 h-3" />
-            Learn more
-          </a>
-        )}
-      </div>
-    );
-  }
+  // The old inline "sponsored quote" variant lived here. It was dead code —
+  // nothing ever set quote.sponsored — and is superseded by ad_placements,
+  // which targets quotes from the Monetisation tab instead.
 
   // ── Helpers ────────────────────────────────────────────────────────────────
   const handleLike = () => {

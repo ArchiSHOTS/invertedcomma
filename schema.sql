@@ -158,3 +158,35 @@ CREATE TABLE IF NOT EXISTS quote_views (
   view_count INTEGER NOT NULL DEFAULT 0,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
+
+-- ── Monetisation ─────────────────────────────────────────────────────────────
+-- An ad is either generic (placement set, no ad_placement_quotes rows) or
+-- quote-targeted (rows present, placement empty). One table serves both.
+CREATE TABLE IF NOT EXISTS ad_placements (
+  id            TEXT PRIMARY KEY,
+  type          TEXT NOT NULL,   -- 'sponsored_card' | 'banner' | 'affiliate' | 'newsletter_ad'
+  status        TEXT NOT NULL DEFAULT 'draft',  -- 'active' | 'paused' | 'draft'
+  label         TEXT NOT NULL DEFAULT '',
+  sponsor_name  TEXT NOT NULL DEFAULT '',
+  sponsor_url   TEXT NOT NULL DEFAULT '',
+  sponsor_label TEXT NOT NULL DEFAULT '',
+  headline      TEXT NOT NULL DEFAULT '',
+  body          TEXT NOT NULL DEFAULT '',
+  cta_text      TEXT NOT NULL DEFAULT '',
+  image_url     TEXT NOT NULL DEFAULT '',
+  placement     TEXT NOT NULL DEFAULT '',
+  start_date    DATE,
+  end_date      DATE,
+  impressions   INTEGER NOT NULL DEFAULT 0,
+  clicks        INTEGER NOT NULL DEFAULT 0,
+  notes         TEXT NOT NULL DEFAULT '',
+  created_at    TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+-- quote_id has no FK — may be a seed quote or a runtime_quotes row.
+CREATE TABLE IF NOT EXISTS ad_placement_quotes (
+  ad_id    TEXT NOT NULL REFERENCES ad_placements(id) ON DELETE CASCADE,
+  quote_id TEXT NOT NULL,
+  PRIMARY KEY (ad_id, quote_id)
+);
+CREATE INDEX IF NOT EXISTS ad_placement_quotes_quote_idx ON ad_placement_quotes(quote_id);

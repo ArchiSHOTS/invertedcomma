@@ -6,7 +6,7 @@ import {
   BookOpen, Sparkles, Send, Shield, ExternalLink,
   Bot, Globe, ShoppingCart, RefreshCw, FileSearch,
 } from "lucide-react";
-import { Quote, Comment } from "../types";
+import { Quote, Comment, SponsorAd } from "../types";
 import { useUser } from "../context/UserContext";
 import { useAnatomyIds } from "../hooks/useAnatomyIds";
 import SiteHeader from "../components/SiteHeader";
@@ -57,6 +57,74 @@ function authHeaders() {
   return { "Content-Type": "application/json", Authorization: `Bearer ${getToken()}` };
 }
 
+/**
+ * Renders an ad targeted at this quote. The CTA always points at
+ * /api/ads/:id/go rather than the sponsor's URL directly — the redirect is
+ * what makes clicks countable. rel="sponsored nofollow" keeps paid links from
+ * passing PageRank, which Google requires.
+ */
+function SponsorAdSlot({ ad }: { ad: SponsorAd }) {
+  const href = `/api/ads/${ad.id}/go`;
+  const label = ad.sponsorLabel || "Sponsored";
+
+  if (ad.type === "banner") {
+    return (
+      <a
+        href={href}
+        target="_blank"
+        rel="sponsored nofollow noopener noreferrer"
+        className="group block rounded-2xl border border-stone-200 bg-white overflow-hidden hover:border-stone-300 transition-colors"
+      >
+        {ad.imageUrl && (
+          <img src={ad.imageUrl} alt="" className="w-full h-24 object-cover" loading="lazy" />
+        )}
+        <div className="p-4 flex items-center gap-3">
+          <div className="flex-1 min-w-0">
+            <p className="text-[9px] font-mono uppercase tracking-widest text-stone-400">{label}</p>
+            {ad.headline && (
+              <p className="text-sm font-semibold text-stone-800 mt-0.5 group-hover:text-stone-900">{ad.headline}</p>
+            )}
+            {ad.body && <p className="text-xs text-stone-500 mt-0.5 line-clamp-2">{ad.body}</p>}
+          </div>
+          {ad.ctaText && (
+            <span className="flex-shrink-0 text-xs font-bold text-white rounded-full px-4 py-2" style={{ background: BRAND }}>
+              {ad.ctaText}
+            </span>
+          )}
+        </div>
+      </a>
+    );
+  }
+
+  // sponsored_card / affiliate — compact card. newsletter_ad never reaches
+  // here (the server excludes it), but fall through harmlessly if it ever does.
+  return (
+    <div className="rounded-2xl border border-stone-200 bg-white p-5 space-y-3">
+      <div className="flex items-center justify-between">
+        <p className="text-[9px] font-mono uppercase tracking-widest text-stone-400">{label}</p>
+        {ad.sponsorName && <p className="text-[10px] text-stone-400">{ad.sponsorName}</p>}
+      </div>
+
+      {ad.imageUrl && (
+        <img src={ad.imageUrl} alt="" className="w-full h-32 object-cover rounded-xl" loading="lazy" />
+      )}
+
+      {ad.headline && <p className="text-sm font-semibold text-stone-800 leading-snug">{ad.headline}</p>}
+      {ad.body && <p className="text-xs text-stone-500 leading-relaxed">{ad.body}</p>}
+
+      <a
+        href={href}
+        target="_blank"
+        rel="sponsored nofollow noopener noreferrer"
+        className="inline-flex items-center gap-1.5 h-9 px-4 rounded-full text-xs font-bold text-white transition-opacity hover:opacity-90"
+        style={{ background: BRAND }}
+      >
+        {ad.ctaText || "Learn more"} <ExternalLink className="w-3 h-3" />
+      </a>
+    </div>
+  );
+}
+
 export default function QuotePage() {
   const { slug } = useParams<{ slug: string }>();
   const navigate = useNavigate();
@@ -65,6 +133,7 @@ export default function QuotePage() {
   const anatomyIds = useAnatomyIds();
 
   const [quote, setQuote] = useState<Quote | null>(null);
+  const [sponsorAd, setSponsorAd] = useState<SponsorAd | null>(null);
   const [comments, setComments] = useState<Comment[]>([]);
   const [aiCounterpoint, setAiCounterpoint] = useState<string | null>(null);
   const [aiSources, setAiSources] = useState<{ title: string; url: string }[]>([]);
@@ -116,6 +185,7 @@ export default function QuotePage() {
         if (!d.quote) { navigate("/", { replace: true }); return; }
         const q: Quote = d.quote;
         setQuote(q);
+        setSponsorAd(d.sponsorAd ?? null);
         setLocalLikes(q.likes ?? 0);
         document.title = `"${q.text.slice(0, 60)}…" — ${q.author} — Deep Dive with Inverted Comma`;
         updateMeta("description", `${q.text} — ${q.author}`);
@@ -861,6 +931,20 @@ export default function QuotePage() {
                         ))}
                       </div>
 
+                      <p className="text-[9px] text-stone-400 font-mono">
+                        Amazon links may contain affiliate tags.
+                      </p>
+                    </section>
+                  )}
+
+                  {/* Sponsor slot. Deliberately outside the "Further reading"
+                      section above — that only renders when the quote has
+                      relatedBooks, which no DB-backed quote does, so nesting
+                      the ad inside it would mean it never showed. */}
+                  <section className="space-y-4">
+                    {sponsorAd ? (
+                      <SponsorAdSlot ad={sponsorAd} />
+                    ) : (
                       <div className="rounded-2xl border border-dashed border-stone-300 bg-stone-50 p-5 text-center space-y-1">
                         <p className="text-[9px] font-mono uppercase tracking-widest text-stone-400">Advertisement</p>
                         <p className="text-xs text-stone-400">
@@ -868,12 +952,8 @@ export default function QuotePage() {
                           <a href="mailto:hello@invertedcomma.com" className="underline hover:text-stone-600 transition-colors">hello@invertedcomma.com</a>
                         </p>
                       </div>
-
-                      <p className="text-[9px] text-stone-400 font-mono">
-                        Amazon links may contain affiliate tags.
-                      </p>
-                    </section>
-                  )}
+                    )}
+                  </section>
                 </>
               )}
 

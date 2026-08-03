@@ -53,6 +53,8 @@ import {
   deletePendingWikiquoteQuotes, countUserSubmissionsSince, getRuntimeQuotesBySubmitter,
   findSimilarQuote, getFavorites, setFavorites, getRuntimeQuotesByIds,
   incrementQuoteView, getTopViewedQuotes,
+  getAdPlacements, createAdPlacement, updateAdPlacement, deleteAdPlacement,
+  getActiveAdForQuote, incrementAdImpression, recordAdClick, type DbAdPlacement,
   getCollections, getPublicCollections, getCollectionById, getPublicCollectionById, createCollection,
   updateCollection, deleteCollection, addQuoteToCollection, removeQuoteFromCollection,
   type DbCollection,
@@ -290,6 +292,39 @@ const QuoteSubmitSchema = z.object({
   tags:       z.array(z.string().max(40)).max(20).optional().default([]),
   turnstileToken: z.string().optional(),
 });
+
+const AdSchema = z.object({
+  type:         z.enum(["sponsored_card", "banner", "affiliate", "newsletter_ad"]),
+  status:       z.enum(["active", "paused", "draft"]).optional().default("draft"),
+  label:        z.string().max(120).optional().default(""),
+  sponsorName:  z.string().max(120).optional().default(""),
+  sponsorUrl:   z.string().url().max(2000).optional().or(z.literal("")).default(""),
+  sponsorLabel: z.string().max(60).optional().default(""),
+  headline:     z.string().max(200).optional().default(""),
+  body:         z.string().max(1000).optional().default(""),
+  ctaText:      z.string().max(60).optional().default(""),
+  imageUrl:     z.string().url().max(2000).optional().or(z.literal("")).default(""),
+  placement:    z.string().max(60).optional().default(""),
+  // "" from an empty date input means "no bound", same as omitting it.
+  startDate:    z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().or(z.literal("")).default(""),
+  endDate:      z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional().or(z.literal("")).default(""),
+  notes:        z.string().max(2000).optional().default(""),
+  quoteIds:     z.array(z.string().min(1)).max(200).optional(),
+});
+
+function adToClient(a: DbAdPlacement) {
+  return {
+    id: a.id, type: a.type, status: a.status, label: a.label,
+    sponsorName: a.sponsor_name, sponsorUrl: a.sponsor_url, sponsorLabel: a.sponsor_label,
+    headline: a.headline, body: a.body, ctaText: a.cta_text, imageUrl: a.image_url,
+    placement: a.placement,
+    // DATE comes back as a Date object; slice to the YYYY-MM-DD an <input type="date"> expects.
+    startDate: a.start_date ? String(a.start_date).slice(0, 10) : "",
+    endDate:   a.end_date   ? String(a.end_date).slice(0, 10)   : "",
+    impressions: a.impressions, clicks: a.clicks, notes: a.notes,
+    createdAt: a.created_at, quoteIds: a.quote_ids || [],
+  };
+}
 
 const MAX_FAVORITES = 5;
 
@@ -1591,7 +1626,23 @@ app.get("/api/quotes/:slugOrId", async (req, res) => {
       .catch(e => console.warn("[views] increment failed:", e?.message));
   }
 
-  res.json({ quote });
+  // Any active ad targeting this quote. newsletter_ad is reserved for the email
+  // digest, so it's never served to a quote page.
+  let sponsorAd: ReturnType<typeof adToClient> | null = null;
+  try {
+    const ad = await getActiveAdForQuote(quote.id);
+    if (ad && ad.type !== "newsletter_ad") {
+      sponsorAd = adToClient(ad);
+      // Counted on serve, fire-and-forget like the view counter above.
+      incrementAdImpression(ad.id)
+        .catch(e => console.warn("[ads] impression increment failed:", e?.message));
+    }
+  } catch (e: any) {
+    // An ad lookup failure must never take down the quote page.
+    console.warn("[ads] lookup failed:", e?.message);
+  }
+
+  res.json({ quote, sponsorAd });
 });
 
 // ── Newsletter ────────────────────────────────────────────────────────────────
@@ -1840,6 +1891,50 @@ app.get("/api/admin/quotes/top", adminMiddleware, async (req, res) => {
   });
 
   res.json({ quotes, total: quotes.length });
+});
+
+// ── Admin: Monetisation (ad placements) ──────────────────────────────────────
+
+app.get("/api/admin/ads", adminMiddleware, async (_req, res) => {
+  const ads = await getAdPlacements();
+  res.json({ ads: ads.map(adToClient) });
+});
+
+app.post("/api/admin/ads", adminMiddleware, validate(AdSchema), async (req: any, res) => {
+  const { quoteIds, ...fields } = req.validated as z.infer<typeof AdSchema>;
+  const created = await createAdPlacement(
+    `ad_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    fields,
+    quoteIds ?? []
+  );
+  res.status(201).json({ ok: true, ad: adToClient(created) });
+});
+
+app.put("/api/admin/ads/:id", adminMiddleware, validate(AdSchema), async (req: any, res) => {
+  const { quoteIds, ...fields } = req.validated as z.infer<typeof AdSchema>;
+  const updated = await updateAdPlacement(req.params.id, fields, quoteIds);
+  if (!updated) return res.status(404).json({ error: "Placement not found" });
+  res.json({ ok: true, ad: adToClient(updated) });
+});
+
+app.delete("/api/admin/ads/:id", adminMiddleware, async (req, res) => {
+  const deleted = await deleteAdPlacement(req.params.id);
+  if (!deleted) return res.status(404).json({ error: "Placement not found" });
+  res.json({ ok: true });
+});
+
+// Click tracker. The frontend links here rather than straight to sponsor_url —
+// linking direct is exactly why clicks were untrackable before.
+app.get("/api/ads/:id/go", async (req, res) => {
+  const url = await recordAdClick(req.params.id);
+  if (!url) return res.status(404).type("text/plain").send("Unknown placement");
+  // Only ever redirect to an absolute http(s) target, so a stored value can't
+  // be used to bounce visitors to javascript:/data: or a same-origin path.
+  if (!/^https?:\/\//i.test(url)) {
+    console.warn("[ads] refusing non-http redirect target for", req.params.id);
+    return res.status(400).type("text/plain").send("Invalid destination");
+  }
+  res.redirect(302, url);
 });
 
 app.get("/api/admin/egress-stats", adminMiddleware, async (_req, res) => {

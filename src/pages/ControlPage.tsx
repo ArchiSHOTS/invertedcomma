@@ -2659,7 +2659,8 @@ interface Ad {
   body: string;            // secondary copy (optional)
   ctaText: string;         // button/link text
   imageUrl: string;        // optional image/logo
-  placement: string;       // e.g. "grid:7", "sidebar", "newsletter"
+  placement: string;       // generic slot, e.g. "grid:7" — empty when quote-targeted
+  quoteIds: string[];      // targeted quotes — empty when using a generic slot
   startDate: string;
   endDate: string;
   impressions: number;
@@ -2679,6 +2680,7 @@ const EMPTY_AD: Omit<Ad, "id" | "impressions" | "clicks"> = {
   ctaText: "Learn more",
   imageUrl: "",
   placement: "grid:7",
+  quoteIds: [],
   startDate: "",
   endDate: "",
   notes: "",
@@ -2706,48 +2708,213 @@ const PLACEMENT_PRESETS = [
   { value: "explore:top",  label: "Explore — top of page"   },
 ];
 
-// Local-storage persistence (no backend endpoint needed for MVP)
-const ADS_KEY = "ic_ads_v1";
-function loadAds(): Ad[] {
-  try { return JSON.parse(localStorage.getItem(ADS_KEY) || "[]"); } catch { return []; }
+// Only the fields the API accepts — id/impressions/clicks are server-owned.
+function adPayload(ad: Ad) {
+  return {
+    type: ad.type, status: ad.status, label: ad.label,
+    sponsorName: ad.sponsorName, sponsorUrl: ad.sponsorUrl, sponsorLabel: ad.sponsorLabel,
+    headline: ad.headline, body: ad.body, ctaText: ad.ctaText, imageUrl: ad.imageUrl,
+    // A quote-targeted ad has no generic slot, and vice versa — never both.
+    placement: ad.quoteIds.length ? "" : ad.placement,
+    quoteIds: ad.quoteIds,
+    startDate: ad.startDate, endDate: ad.endDate, notes: ad.notes,
+  };
 }
-function saveAds(ads: Ad[]) {
-  localStorage.setItem(ADS_KEY, JSON.stringify(ads));
+
+/**
+ * Debounced search over /api/admin/quotes (which takes `search`, not `q`),
+ * with the current selection shown as removable chips.
+ */
+function QuoteTargetPicker({
+  selectedIds, onChange,
+}: {
+  selectedIds: string[];
+  onChange: (ids: string[]) => void;
+}) {
+  const [search, setSearch] = useState("");
+  const [results, setResults] = useState<Quote[]>([]);
+  const [loading, setLoading] = useState(false);
+  // Chips need text/author, but selectedIds alone are just ids — so resolved
+  // quotes are cached here as they're seen, and fetched on mount when editing
+  // an existing ad.
+  const [known, setKnown] = useState<Record<string, Quote>>({});
+
+  useEffect(() => {
+    const missing = selectedIds.filter(id => !known[id]);
+    if (!missing.length) return;
+    let cancelled = false;
+    (async () => {
+      const found: Record<string, Quote> = {};
+      for (const id of missing) {
+        try {
+          const r = await fetch(`/api/quotes/${encodeURIComponent(id)}`);
+          if (r.ok) { const d = await r.json(); if (d.quote) found[d.quote.id] = d.quote; }
+        } catch { /* leave unresolved — chip falls back to the raw id */ }
+      }
+      if (!cancelled && Object.keys(found).length) setKnown(k => ({ ...k, ...found }));
+    })();
+    return () => { cancelled = true; };
+  }, [selectedIds]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (search.trim().length < 2) { setResults([]); return; }
+    const t = setTimeout(async () => {
+      setLoading(true);
+      try {
+        const r = await fetch(
+          `/api/admin/quotes?search=${encodeURIComponent(search.trim())}&limit=8&status=published`,
+          { headers: authHeaders() }
+        );
+        if (r.ok) {
+          const d = await r.json();
+          setResults(d.quotes || []);
+          setKnown(k => ({ ...k, ...Object.fromEntries((d.quotes || []).map((q: Quote) => [q.id, q])) }));
+        }
+      } finally { setLoading(false); }
+    }, 300);
+    return () => clearTimeout(t);
+  }, [search]);
+
+  const toggle = (id: string) =>
+    onChange(selectedIds.includes(id) ? selectedIds.filter(x => x !== id) : [...selectedIds, id]);
+
+  return (
+    <div className="space-y-3">
+      {selectedIds.length > 0 && (
+        <div className="flex flex-wrap gap-1.5">
+          {selectedIds.map(id => {
+            const q = known[id];
+            return (
+              <span key={id} className="inline-flex items-center gap-1.5 max-w-full bg-stone-100 text-stone-700 rounded-full pl-3 pr-1.5 py-1 text-xs">
+                <span className="truncate max-w-[220px]">
+                  {q ? `"${q.text.slice(0, 40)}${q.text.length > 40 ? "…" : ""}" — ${q.author}` : id}
+                </span>
+                <button
+                  onClick={() => toggle(id)}
+                  className="w-4 h-4 rounded-full flex items-center justify-center text-stone-400 hover:text-rose-600 hover:bg-white flex-shrink-0"
+                  title="Remove"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      <div className="relative">
+        <Search className="w-3.5 h-3.5 text-stone-300 absolute left-3 top-1/2 -translate-y-1/2" />
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="Search published quotes by text or author…"
+          className="w-full border border-stone-200 rounded-xl pl-8 pr-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-stone-200"
+        />
+      </div>
+
+      {loading && <p className="text-xs text-stone-400">Searching…</p>}
+
+      {results.length > 0 && (
+        <div className="border border-stone-200 rounded-xl divide-y divide-stone-100 max-h-56 overflow-y-auto">
+          {results.map(q => {
+            const on = selectedIds.includes(q.id);
+            return (
+              <button
+                key={q.id}
+                onClick={() => toggle(q.id)}
+                className="w-full text-left px-3 py-2.5 hover:bg-stone-50 transition-colors flex items-start gap-2.5"
+              >
+                <div className={`w-4 h-4 rounded border-2 flex items-center justify-center flex-shrink-0 mt-0.5 ${
+                  on ? "border-stone-900 bg-stone-900" : "border-stone-300"
+                }`}>
+                  {on && <CheckCircle className="w-2.5 h-2.5 text-white" />}
+                </div>
+                <div className="min-w-0">
+                  <p className="text-xs font-serif italic text-stone-700 line-clamp-2">"{q.text}"</p>
+                  <p className="text-[10px] text-stone-400 mt-0.5">— {q.author}</p>
+                </div>
+              </button>
+            );
+          })}
+        </div>
+      )}
+
+      {search.trim().length >= 2 && !loading && results.length === 0 && (
+        <p className="text-xs text-stone-400">No published quotes match that search.</p>
+      )}
+    </div>
+  );
 }
 
 function MonetisationTab() {
-  const [ads, setAds] = useState<Ad[]>(loadAds);
+  const [ads, setAds] = useState<Ad[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
   const [editing, setEditing] = useState<Ad | null>(null);
   const [isNew, setIsNew] = useState(false);
   const [activeType, setActiveType] = useState<AdType | "all">("all");
   const [copiedId, setCopiedId] = useState<string | null>(null);
 
-  const persist = (next: Ad[]) => { setAds(next); saveAds(next); };
+  const load = useCallback(() => {
+    setLoading(true);
+    fetch("/api/admin/ads", { headers: authHeaders() })
+      .then(r => r.json())
+      .then(d => setAds(d.ads || []))
+      .catch(() => setError("Couldn't load placements."))
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
 
   const startNew = (type: AdType = "sponsored_card") => {
-    const fresh: Ad = { ...EMPTY_AD, type, id: `ad_${Date.now()}`, impressions: 0, clicks: 0 };
-    setEditing(fresh);
+    setEditing({ ...EMPTY_AD, type, id: "", impressions: 0, clicks: 0 });
     setIsNew(true);
   };
 
-  const startEdit = (ad: Ad) => { setEditing({ ...ad }); setIsNew(false); };
+  const startEdit = (ad: Ad) => { setEditing({ ...ad, quoteIds: ad.quoteIds ?? [] }); setIsNew(false); };
 
-  const save = () => {
+  const save = async () => {
     if (!editing) return;
-    const next = isNew
-      ? [...ads, editing]
-      : ads.map(a => a.id === editing.id ? editing : a);
-    persist(next);
-    setEditing(null);
+    setSaving(true);
+    setError("");
+    try {
+      const r = await fetch(
+        isNew ? "/api/admin/ads" : `/api/admin/ads/${editing.id}`,
+        {
+          method: isNew ? "POST" : "PUT",
+          headers: authHeaders(),
+          body: JSON.stringify(adPayload(editing)),
+        }
+      );
+      const d = await r.json();
+      if (!r.ok) { setError(d.error || "Save failed."); return; }
+      setEditing(null);
+      load();
+    } catch {
+      setError("Save failed.");
+    } finally {
+      setSaving(false);
+    }
   };
 
-  const remove = (id: string) => persist(ads.filter(a => a.id !== id));
+  const remove = async (id: string) => {
+    setAds(prev => prev.filter(a => a.id !== id));
+    await fetch(`/api/admin/ads/${id}`, { method: "DELETE", headers: authHeaders() }).catch(() => {});
+    load();
+  };
 
-  const toggleStatus = (id: string) => persist(ads.map(a => {
-    if (a.id !== id) return a;
-    const next: AdStatus = a.status === "active" ? "paused" : "active";
-    return { ...a, status: next };
-  }));
+  const toggleStatus = async (id: string) => {
+    const ad = ads.find(a => a.id === id);
+    if (!ad) return;
+    const status: AdStatus = ad.status === "active" ? "paused" : "active";
+    setAds(prev => prev.map(a => a.id === id ? { ...a, status } : a));
+    await fetch(`/api/admin/ads/${id}`, {
+      method: "PUT", headers: authHeaders(),
+      body: JSON.stringify({ ...adPayload(ad), status }),
+    }).catch(() => {});
+    load();
+  };
 
   const copySnippet = (ad: Ad) => {
     const snippet = `<!-- Inverted Comma Ad: ${ad.label} -->\n<a href="${ad.sponsorUrl}" data-ic-ad="${ad.id}">${ad.headline}</a>`;
@@ -2812,7 +2979,11 @@ function MonetisationTab() {
       </div>
 
       {/* Placements list */}
-      {filtered.length === 0 ? (
+      {loading ? (
+        <div className="space-y-3">
+          {[...Array(3)].map((_, i) => <div key={i} className="h-24 bg-stone-100 rounded-2xl animate-pulse" />)}
+        </div>
+      ) : filtered.length === 0 ? (
         <div className="text-center py-20 bg-white border border-dashed border-stone-200 rounded-2xl">
           <Megaphone className="w-8 h-8 text-stone-200 mx-auto mb-3" />
           <p className="text-stone-400 text-sm">No placements yet.</p>
@@ -2849,7 +3020,12 @@ function MonetisationTab() {
                   </div>
                   <p className="text-xs text-stone-500 truncate">{ad.sponsorName}{ad.headline ? ` · "${ad.headline}"` : ""}</p>
                   <div className="flex items-center gap-4 mt-2 text-[11px] text-stone-400">
-                    <span className="flex items-center gap-1"><MapPin className="w-3 h-3" />{ad.placement || "—"}</span>
+                    <span className="flex items-center gap-1">
+                      <MapPin className="w-3 h-3" />
+                      {ad.quoteIds?.length
+                        ? `${ad.quoteIds.length} quote${ad.quoteIds.length !== 1 ? "s" : ""}`
+                        : (ad.placement || "—")}
+                    </span>
                     <span>{ad.impressions.toLocaleString()} impr.</span>
                     <span>{ad.clicks.toLocaleString()} clicks</span>
                     <span>CTR {ctrAd}%</span>
@@ -3060,27 +3236,67 @@ function MonetisationTab() {
                       className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-stone-200"
                     />
                   </div>
-                  {/* Placement */}
+                  {/* Targeting — a generic slot OR specific quotes, never both */}
                   <div>
                     <label className="block text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1.5">
-                      <span className="flex items-center gap-1"><MapPin className="w-3 h-3" />Placement slot</span>
+                      <span className="flex items-center gap-1"><MapPin className="w-3 h-3" />Targeting</span>
                     </label>
-                    <select
-                      value={editing.placement}
-                      onChange={e => setEditing(ed => ed ? { ...ed, placement: e.target.value } : ed)}
-                      className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-200"
-                    >
-                      {PLACEMENT_PRESETS.map(p => (
-                        <option key={p.value} value={p.value}>{p.label}</option>
-                      ))}
-                      <option value="custom">Custom…</option>
-                    </select>
-                    {editing.placement === "custom" && (
-                      <input
-                        className="w-full mt-2 border border-stone-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-stone-200"
-                        placeholder="Describe placement"
-                        onChange={e => setEditing(ed => ed ? { ...ed, placement: e.target.value } : ed)}
-                      />
+
+                    <div className="flex gap-1 mb-3">
+                      <button
+                        onClick={() => setEditing(ed => ed ? { ...ed, quoteIds: [], placement: ed.placement || "grid:7" } : ed)}
+                        className={`h-8 px-3 rounded-full text-xs font-medium transition-colors ${
+                          editing.quoteIds.length === 0 ? "bg-stone-900 text-white" : "text-stone-500 hover:bg-stone-100"
+                        }`}
+                      >
+                        Generic slot
+                      </button>
+                      <button
+                        onClick={() => setEditing(ed => ed ? { ...ed, placement: "" } : ed)}
+                        className={`h-8 px-3 rounded-full text-xs font-medium transition-colors ${
+                          editing.quoteIds.length > 0 || editing.placement === ""
+                            ? "bg-stone-900 text-white" : "text-stone-500 hover:bg-stone-100"
+                        }`}
+                      >
+                        Specific quotes
+                      </button>
+                    </div>
+
+                    {editing.quoteIds.length === 0 && editing.placement !== "" ? (
+                      <>
+                        <select
+                          value={PLACEMENT_PRESETS.some(p => p.value === editing.placement) ? editing.placement : "custom"}
+                          onChange={e => setEditing(ed => ed ? { ...ed, placement: e.target.value === "custom" ? " " : e.target.value } : ed)}
+                          className="w-full border border-stone-200 rounded-xl px-3 py-2.5 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-200"
+                        >
+                          {PLACEMENT_PRESETS.map(p => (
+                            <option key={p.value} value={p.value}>{p.label}</option>
+                          ))}
+                          <option value="custom">Custom…</option>
+                        </select>
+                        {!PLACEMENT_PRESETS.some(p => p.value === editing.placement) && (
+                          <input
+                            value={editing.placement.trim()}
+                            className="w-full mt-2 border border-stone-200 rounded-xl px-3 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-stone-200"
+                            placeholder="Describe placement, e.g. grid:22"
+                            onChange={e => setEditing(ed => ed ? { ...ed, placement: e.target.value } : ed)}
+                          />
+                        )}
+                        <p className="text-[10px] text-stone-400 mt-2">
+                          Generic slots aren't rendered on the public site yet — only quote-targeted ads are.
+                        </p>
+                      </>
+                    ) : (
+                      <>
+                        <QuoteTargetPicker
+                          selectedIds={editing.quoteIds}
+                          onChange={ids => setEditing(ed => ed ? { ...ed, quoteIds: ids, placement: "" } : ed)}
+                        />
+                        <p className="text-[10px] text-stone-400 mt-2">
+                          Shows on each selected quote's page while active and within its flight dates.
+                          If several ads target one quote, the newest wins.
+                        </p>
+                      </>
                     )}
                   </div>
                   {/* Dates */}
@@ -3113,17 +3329,25 @@ function MonetisationTab() {
               </div>
 
               {/* Modal footer */}
-              <div className="flex items-center justify-between px-6 py-4 border-t border-stone-100 sticky bottom-0 bg-white">
+              <div className="flex items-center justify-between gap-3 px-6 py-4 border-t border-stone-100 sticky bottom-0 bg-white">
                 <button onClick={() => setEditing(null)} className="text-sm text-stone-400 hover:text-stone-700">
                   Cancel
                 </button>
-                <button
-                  onClick={save}
-                  className="flex items-center gap-2 bg-stone-900 text-white rounded-full px-5 py-2 text-sm font-medium hover:bg-stone-700 transition-colors"
-                >
-                  <Save className="w-3.5 h-3.5" />
-                  {isNew ? "Create placement" : "Save changes"}
-                </button>
+                <div className="flex items-center gap-3 min-w-0">
+                  {error && (
+                    <p className="text-xs text-rose-600 flex items-center gap-1.5 truncate">
+                      <AlertCircle className="w-3.5 h-3.5 flex-shrink-0" /> {error}
+                    </p>
+                  )}
+                  <button
+                    onClick={save}
+                    disabled={saving}
+                    className="flex items-center gap-2 bg-stone-900 text-white rounded-full px-5 py-2 text-sm font-medium hover:bg-stone-700 disabled:opacity-50 transition-colors flex-shrink-0"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    {saving ? "Saving…" : isNew ? "Create placement" : "Save changes"}
+                  </button>
+                </div>
               </div>
             </div>
           </div>
