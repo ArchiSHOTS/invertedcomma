@@ -66,61 +66,76 @@ function authHeaders() {
 function SponsorAdSlot({ ad }: { ad: SponsorAd }) {
   const href = `/api/ads/${ad.id}/go`;
   const label = ad.sponsorLabel || "Sponsored";
+  // A banner reads as a wider strip; cards sit on white. Both share the same
+  // square-image-left layout so the slot looks consistent across types.
+  const isBanner = ad.type === "banner";
 
-  if (ad.type === "banner") {
-    return (
-      <a
-        href={href}
-        target="_blank"
-        rel="sponsored nofollow noopener noreferrer"
-        className="group block rounded-2xl border border-stone-200 bg-white overflow-hidden hover:border-stone-300 transition-colors"
-      >
-        {ad.imageUrl && (
-          <img src={ad.imageUrl} alt="" className="w-full h-24 object-cover" loading="lazy" />
-        )}
-        <div className="p-4 flex items-center gap-3">
-          <div className="flex-1 min-w-0">
-            <p className="text-[9px] font-mono uppercase tracking-widest text-stone-400">{label}</p>
-            {ad.headline && (
-              <p className="text-sm font-semibold text-stone-800 mt-0.5 group-hover:text-stone-900">{ad.headline}</p>
-            )}
-            {ad.body && <p className="text-xs text-stone-500 mt-0.5 line-clamp-2">{ad.body}</p>}
-          </div>
-          {ad.ctaText && (
-            <span className="flex-shrink-0 text-xs font-bold text-white rounded-full px-4 py-2" style={{ background: BRAND }}>
-              {ad.ctaText}
-            </span>
-          )}
-        </div>
-      </a>
-    );
-  }
-
-  // sponsored_card / affiliate — compact card. newsletter_ad never reaches
-  // here (the server excludes it), but fall through harmlessly if it ever does.
   return (
-    <div className="rounded-2xl border border-stone-200 bg-white p-5 space-y-3">
-      <div className="flex items-center justify-between">
-        <p className="text-[9px] font-mono uppercase tracking-widest text-stone-400">{label}</p>
-        {ad.sponsorName && <p className="text-[10px] text-stone-400">{ad.sponsorName}</p>}
+    <div
+      className={`relative rounded-2xl border overflow-hidden transition-colors ${
+        isBanner ? "border-transparent" : "border-stone-200 bg-white hover:border-stone-300"
+      }`}
+      style={isBanner ? { background: `${BRAND}0F`, borderColor: `${BRAND}33` } : undefined}
+    >
+      {/* Brand edge — makes the slot read as deliberate placement, not chrome. */}
+      <span className="absolute left-0 inset-y-0 w-1" style={{ background: BRAND }} aria-hidden="true" />
+
+      <div className="flex items-stretch gap-4 p-4 pl-5 sm:gap-5 sm:p-5 sm:pl-6">
+        {ad.imageUrl && (
+          <a
+            href={href}
+            target="_blank"
+            rel="sponsored nofollow noopener noreferrer"
+            className="flex-shrink-0 self-start"
+            tabIndex={-1}
+            aria-hidden="true"
+          >
+            <img
+              src={ad.imageUrl}
+              alt=""
+              loading="lazy"
+              /* Square, fixed footprint — a portrait or wide source is cropped
+                 to the same box so every placement lines up identically. */
+              className="w-20 h-20 sm:w-28 sm:h-28 rounded-xl object-cover bg-stone-100"
+            />
+          </a>
+        )}
+
+        <div className="flex-1 min-w-0 flex flex-col">
+          <div className="flex items-center gap-2 flex-wrap">
+            <span
+              className="text-[9px] font-bold uppercase tracking-widest px-2 py-0.5 rounded-full"
+              style={{ background: `${BRAND}1A`, color: BRAND }}
+            >
+              {label}
+            </span>
+            {ad.sponsorName && (
+              <span className="text-[11px] text-stone-400 truncate">{ad.sponsorName}</span>
+            )}
+          </div>
+
+          {ad.headline && (
+            <p className="text-sm sm:text-base font-semibold text-stone-900 leading-snug mt-1.5">
+              {ad.headline}
+            </p>
+          )}
+          {ad.body && (
+            <p className="text-xs sm:text-sm text-stone-500 leading-relaxed mt-1 line-clamp-3">
+              {ad.body}
+            </p>
+          )}
+
+          <a
+            href={href}
+            target="_blank"
+            rel="sponsored nofollow noopener noreferrer"
+            className="inline-flex items-center gap-1.5 h-9 px-4 rounded-full text-xs font-bold text-white transition-opacity hover:opacity-90 mt-3 self-start"
+            style={{ background: BRAND }}
+          >
+            {ad.ctaText || "Learn more"} <ExternalLink className="w-3 h-3" />
+          </a>
+        </div>
       </div>
-
-      {ad.imageUrl && (
-        <img src={ad.imageUrl} alt="" className="w-full h-32 object-cover rounded-xl" loading="lazy" />
-      )}
-
-      {ad.headline && <p className="text-sm font-semibold text-stone-800 leading-snug">{ad.headline}</p>}
-      {ad.body && <p className="text-xs text-stone-500 leading-relaxed">{ad.body}</p>}
-
-      <a
-        href={href}
-        target="_blank"
-        rel="sponsored nofollow noopener noreferrer"
-        className="inline-flex items-center gap-1.5 h-9 px-4 rounded-full text-xs font-bold text-white transition-opacity hover:opacity-90"
-        style={{ background: BRAND }}
-      >
-        {ad.ctaText || "Learn more"} <ExternalLink className="w-3 h-3" />
-      </a>
     </div>
   );
 }
@@ -587,6 +602,17 @@ export default function QuotePage() {
           </div>
         </section>
 
+        {/* ── Sponsor slot ───────────────────────────────────────────────
+            Sits between the quote and the tab bar, so it's visible on every
+            section (Context / Deep Dive / Anatomy / Discuss) rather than only
+            inside one panel. Renders nothing when no ad is running, so an
+            unsold quote page keeps its original spacing. */}
+        {sponsorAd && (
+          <div className="max-w-3xl mx-auto w-full px-4 sm:px-6 pt-6">
+            <SponsorAdSlot ad={sponsorAd} />
+          </div>
+        )}
+
         {/* ── Sticky tab bar ─────────────────────────────────────────── */}
         <div
           ref={tabBarRef}
@@ -937,14 +963,10 @@ export default function QuotePage() {
                     </section>
                   )}
 
-                  {/* Sponsor slot. Deliberately outside the "Further reading"
-                      section above — that only renders when the quote has
-                      relatedBooks, which no DB-backed quote does, so nesting
-                      the ad inside it would mean it never showed. */}
-                  <section className="space-y-4">
-                    {sponsorAd ? (
-                      <SponsorAdSlot ad={sponsorAd} />
-                    ) : (
+                  {/* House "advertise with us" pitch — only when no paid ad is
+                      running, since that one renders above the tabs. */}
+                  {!sponsorAd && (
+                    <section>
                       <div className="rounded-2xl border border-dashed border-stone-300 bg-stone-50 p-5 text-center space-y-1">
                         <p className="text-[9px] font-mono uppercase tracking-widest text-stone-400">Advertisement</p>
                         <p className="text-xs text-stone-400">
@@ -952,8 +974,8 @@ export default function QuotePage() {
                           <a href="mailto:hello@invertedcomma.com" className="underline hover:text-stone-600 transition-colors">hello@invertedcomma.com</a>
                         </p>
                       </div>
-                    )}
-                  </section>
+                    </section>
+                  )}
                 </>
               )}
 
