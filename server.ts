@@ -52,6 +52,7 @@ import {
   updateRuntimeQuote, deleteRuntimeQuote, bulkSetRuntimeQuoteStatus, bulkEditRuntimeQuotes,
   deletePendingWikiquoteQuotes, countUserSubmissionsSince, getRuntimeQuotesBySubmitter,
   findSimilarQuote, getFavorites, setFavorites, getRuntimeQuotesByIds,
+  incrementQuoteView, getTopViewedQuotes,
   getCollections, getPublicCollections, getCollectionById, getPublicCollectionById, createCollection,
   updateCollection, deleteCollection, addQuoteToCollection, removeQuoteFromCollection,
   type DbCollection,
@@ -1550,14 +1551,47 @@ app.get("/api/tags", async (req, res) => {
   }
 });
 
+// ── Quote view counter ────────────────────────────────────────────────────────
+// Internal counter, independent of GA4. Dedup is in-memory rather than
+// session/cookie-backed: there's no session infra for anonymous visitors, and a
+// DB-backed dedup table would cost a write per view to save a write per view.
+// The map resets on deploy, which lets a repeat viewer be counted twice right
+// after a restart — a harmless overcount, not worth persisting state for.
+const recentViews = new Map<string, number>(); // `${ip}:${quoteId}` -> expiry ms
+const VIEW_DEDUP_WINDOW_MS = 30 * 60_000;
+
+function shouldCountView(ip: string, quoteId: string): boolean {
+  const key = `${ip}:${quoteId}`;
+  const now = Date.now();
+  const expiry = recentViews.get(key);
+  if (expiry && expiry > now) return false;
+  recentViews.set(key, now + VIEW_DEDUP_WINDOW_MS);
+  return true;
+}
+
+// Sweep expired keys so the map can't grow unbounded on a long-lived process.
+// unref() so this timer never keeps the process alive on shutdown.
+setInterval(() => {
+  const now = Date.now();
+  for (const [key, expiry] of recentViews) {
+    if (expiry <= now) recentViews.delete(key);
+  }
+}, 10 * 60_000).unref();
+
 app.get("/api/quotes/:slugOrId", async (req, res) => {
   const { slugOrId } = req.params;
   recordEndpointDbRead("/api/quotes/:slugOrId");
   const seedQ = getEnrichedQuotes().find((q) => q.slug === slugOrId || q.id === slugOrId);
-  if (seedQ) return res.json({ quote: seedQ });
-  const rq = await resolvePublishedQuote(slugOrId);
-  if (!rq) return res.status(404).json({ error: "Quote not found" });
-  res.json({ quote: rq });
+  const quote = seedQ ?? await resolvePublishedQuote(slugOrId);
+  if (!quote) return res.status(404).json({ error: "Quote not found" });
+
+  // Fire-and-forget — the response must not wait on the counter write.
+  if (shouldCountView(req.ip || "unknown", quote.id)) {
+    incrementQuoteView(quote.id)
+      .catch(e => console.warn("[views] increment failed:", e?.message));
+  }
+
+  res.json({ quote });
 });
 
 // ── Newsletter ────────────────────────────────────────────────────────────────
@@ -1781,6 +1815,31 @@ app.get("/api/admin/quotes", adminMiddleware, async (req, res) => {
 app.post("/api/admin/quotes/bulk/delete-pending-wikiquote", adminMiddleware, async (_req, res) => {
   const deleted = await deletePendingWikiquoteQuotes();
   res.json({ ok: true, deleted });
+});
+
+// Most-viewed quotes, by our own counter. Rows whose quote_id belongs to a
+// static seed quote come back from the DB with null quote fields, so they're
+// filled in here from the seed array (which the SQL join can't reach).
+app.get("/api/admin/quotes/top", adminMiddleware, async (req, res) => {
+  const limit = Math.min(500, Math.max(1, Number(req.query.limit) || 50));
+  const rows = await getTopViewedQuotes(limit);
+  const seeds = getEnrichedQuotes();
+
+  const quotes = rows.map((r) => {
+    const seed = r.slug ? null : seeds.find((s) => s.id === r.quote_id);
+    return {
+      id:        r.quote_id,
+      slug:      r.slug      ?? seed?.slug   ?? null,
+      text:      r.text      ?? seed?.text   ?? "(quote no longer available)",
+      author:    r.author    ?? seed?.author ?? "Unknown",
+      likes:     r.likes     ?? seed?.likes     ?? 0,
+      bookmarks: r.bookmarks ?? seed?.bookmarks ?? 0,
+      viewCount: r.view_count,
+      lastViewedAt: r.updated_at,
+    };
+  });
+
+  res.json({ quotes, total: quotes.length });
 });
 
 app.get("/api/admin/egress-stats", adminMiddleware, async (_req, res) => {

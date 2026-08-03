@@ -3133,11 +3133,178 @@ function MonetisationTab() {
   );
 }
 
-type Tab = "overview" | "quotes" | "social" | "authors" | "sources" | "tags" | "users" | "discussions" | "subscribers" | "ai" | "monetisation";
+// ── Top quotes tab ────────────────────────────────────────────────────────────
+interface TopQuote {
+  id: string;
+  slug: string | null;
+  text: string;
+  author: string;
+  likes: number;
+  bookmarks: number;
+  viewCount: number;
+  lastViewedAt: string;
+}
+
+type TopSort = "viewCount" | "likes" | "bookmarks";
+
+function TopQuotesTab() {
+  const [quotes, setQuotes] = useState<TopQuote[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [sort, setSort] = useState<TopSort>("viewCount");
+  const [search, setSearch] = useState("");
+
+  const load = useCallback(() => {
+    setLoading(true);
+    fetch("/api/admin/quotes/top?limit=200", { headers: authHeaders() })
+      .then(r => r.json())
+      .then(d => setQuotes(d.quotes || []))
+      .finally(() => setLoading(false));
+  }, []);
+
+  useEffect(() => { load(); }, [load]);
+
+  const filtered = quotes
+    .filter(q => !search ||
+      q.text.toLowerCase().includes(search.toLowerCase()) ||
+      q.author.toLowerCase().includes(search.toLowerCase()))
+    .slice()
+    .sort((a, b) => b[sort] - a[sort]);
+
+  const paged = usePaged([search, sort]);
+  const totalViews = quotes.reduce((n, q) => n + q.viewCount, 0);
+
+  const SortHeader = ({ label, field }: { label: string; field: TopSort }) => (
+    <th className="px-5 py-3">
+      <button
+        onClick={() => setSort(field)}
+        className={`flex items-center gap-1 ml-auto font-bold uppercase tracking-wider text-[10px] transition-colors ${
+          sort === field ? "text-stone-900" : "text-stone-500 hover:text-stone-700"
+        }`}
+      >
+        {label}
+        {sort === field && <ChevronDown className="w-3 h-3" />}
+      </button>
+    </th>
+  );
+
+  return (
+    <div className="space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-xl font-bold text-stone-900">Top quotes</h2>
+          <p className="text-xs text-stone-500 mt-0.5">
+            {quotes.length} quote{quotes.length !== 1 ? "s" : ""} viewed · {totalViews.toLocaleString()} total views
+          </p>
+        </div>
+        <button
+          onClick={load}
+          className="flex items-center gap-1.5 h-8 px-3 border border-stone-300 text-xs text-stone-600 rounded-full hover:bg-stone-50 transition-colors"
+        >
+          <RefreshCw className="w-3 h-3" /> Refresh
+        </button>
+      </div>
+
+      <p className="text-[11px] text-stone-400 bg-stone-50 border border-stone-200 rounded-xl px-3 py-2">
+        Our own counter, separate from Google Analytics. One view per IP per quote every 30 minutes.
+        The dedup window is in memory, so a redeploy can let a repeat viewer be counted once more.
+      </p>
+
+      <div className="relative">
+        <Search className="w-3.5 h-3.5 text-stone-300 absolute left-3 top-1/2 -translate-y-1/2" />
+        <input
+          value={search}
+          onChange={e => setSearch(e.target.value)}
+          placeholder="Search quote text or author…"
+          className="w-full sm:max-w-sm border border-stone-200 rounded-xl pl-8 pr-3 py-2 text-xs bg-white focus:outline-none focus:ring-2 focus:ring-stone-900/10"
+        />
+      </div>
+
+      {loading ? (
+        <div className="space-y-2">
+          {[...Array(4)].map((_, i) => <div key={i} className="h-12 bg-stone-100 rounded-xl animate-pulse" />)}
+        </div>
+      ) : filtered.length === 0 ? (
+        <div className="text-center py-16 bg-white border border-stone-200 rounded-2xl">
+          <BarChart2 className="w-8 h-8 text-stone-200 mx-auto mb-3" />
+          <p className="text-sm text-stone-400">
+            {quotes.length === 0 ? "No views recorded yet." : "No quotes match that search."}
+          </p>
+          {quotes.length === 0 && (
+            <p className="text-xs text-stone-300 mt-1">Counts start accruing as visitors open quote pages.</p>
+          )}
+        </div>
+      ) : (
+        <>
+          <div className="bg-white border border-stone-200 rounded-2xl overflow-x-auto">
+            <table className="w-full min-w-[640px] text-xs">
+              <thead>
+                <tr className="border-b border-stone-100 bg-stone-50">
+                  <th className="text-left px-5 py-3 font-bold text-stone-500 uppercase tracking-wider text-[10px] w-10">#</th>
+                  <th className="text-left px-5 py-3 font-bold text-stone-500 uppercase tracking-wider text-[10px]">Quote</th>
+                  <SortHeader label="Views" field="viewCount" />
+                  <SortHeader label="Likes" field="likes" />
+                  <SortHeader label="Saves" field="bookmarks" />
+                  <th className="text-right px-5 py-3 font-bold text-stone-500 uppercase tracking-wider text-[10px]">Last viewed</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-stone-100">
+                {filtered.slice(paged.from, paged.to).map((q, i) => (
+                  <tr key={q.id} className="hover:bg-stone-50 transition-colors">
+                    <td className="px-5 py-3 text-stone-300 font-mono">{paged.from + i + 1}</td>
+                    <td className="px-5 py-3 max-w-md">
+                      {q.slug ? (
+                        <Link to={`/q/${q.slug}`} target="_blank" className="group">
+                          <p className="font-serif italic text-stone-700 line-clamp-2 group-hover:text-stone-900 transition-colors">"{q.text}"</p>
+                          <p className="text-[10px] text-stone-400 mt-0.5">— {q.author}</p>
+                        </Link>
+                      ) : (
+                        <>
+                          <p className="font-serif italic text-stone-700 line-clamp-2">"{q.text}"</p>
+                          <p className="text-[10px] text-stone-400 mt-0.5">— {q.author}</p>
+                        </>
+                      )}
+                    </td>
+                    <td className="px-5 py-3 text-right font-mono font-bold text-stone-800">{q.viewCount.toLocaleString()}</td>
+                    <td className="px-5 py-3 text-right font-mono text-stone-500">{q.likes.toLocaleString()}</td>
+                    <td className="px-5 py-3 text-right font-mono text-stone-500">{q.bookmarks.toLocaleString()}</td>
+                    <td className="px-5 py-3 text-right text-stone-400 font-mono whitespace-nowrap">
+                      {new Date(q.lastViewedAt).toLocaleDateString()}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+
+          {filtered.length > paged.perPage && (
+            <div className="flex items-center justify-between text-xs text-stone-500">
+              <span>Showing {paged.from + 1}–{Math.min(paged.to, filtered.length)} of {filtered.length}</span>
+              <div className="flex gap-2">
+                <button
+                  onClick={() => paged.setPage(p => Math.max(1, p - 1))}
+                  disabled={paged.page === 1}
+                  className="h-8 px-3 border border-stone-300 rounded-full disabled:opacity-40 hover:bg-stone-50 transition-colors"
+                >Previous</button>
+                <button
+                  onClick={() => paged.setPage(p => (p * paged.perPage < filtered.length ? p + 1 : p))}
+                  disabled={paged.to >= filtered.length}
+                  className="h-8 px-3 border border-stone-300 rounded-full disabled:opacity-40 hover:bg-stone-50 transition-colors"
+                >Next</button>
+              </div>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+type Tab = "overview" | "quotes" | "top" | "social" | "authors" | "sources" | "tags" | "users" | "discussions" | "subscribers" | "ai" | "monetisation";
 
 const TABS: { key: Tab; label: string; Icon: React.ElementType; adminOnly?: boolean }[] = [
   { key: "overview",      label: "Overview",      Icon: LayoutDashboard },
   { key: "quotes",        label: "Quotes",        Icon: QuoteIcon },
+  { key: "top",           label: "Top Quotes",    Icon: BarChart2 },
   { key: "social",        label: "Social Content", Icon: ImageIcon },
   { key: "authors",       label: "Authors",       Icon: Users },
   { key: "sources",       label: "Sources",       Icon: BookOpen },
@@ -3284,6 +3451,7 @@ export default function ControlPage() {
         <main className="flex-1 px-5 md:px-8 py-8 max-w-5xl w-full mx-auto">
           {activeTab === "overview"     && <OverviewTab />}
           {activeTab === "quotes"       && <QuotesTab />}
+          {activeTab === "top"          && <TopQuotesTab />}
           {activeTab === "social"       && <SocialContentTab />}
           {activeTab === "authors"      && <AuthorsTab />}
           {activeTab === "sources"      && <SourcesTab />}

@@ -149,3 +149,12 @@ CREATE TABLE IF NOT EXISTS collection_quotes (
   added_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (collection_id, quote_id)
 );
+
+-- ── Quote views (internal counter, separate from GA4) ────────────────────────
+-- quote_id has no FK — it may reference a runtime_quotes row or a static seed
+-- quote (same convention as quote_likes / user_favorites).
+CREATE TABLE IF NOT EXISTS quote_views (
+  quote_id   TEXT PRIMARY KEY,
+  view_count INTEGER NOT NULL DEFAULT 0,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);

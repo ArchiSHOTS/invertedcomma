@@ -248,6 +248,15 @@ export async function runMigrations() {
     PRIMARY KEY (collection_id, quote_id)
   )`);
 
+  // Internal view counter — separate from GA4, keyed by quote id so the admin
+  // "Top quotes" list works for static seed quotes and runtime_quotes alike.
+  // No FK on quote_id, same convention as quote_likes.
+  await pool.query(`CREATE TABLE IF NOT EXISTS quote_views (
+    quote_id   TEXT PRIMARY KEY,
+    view_count INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+
   // Dedup support for free-text favourites and submissions.
   await pool.query(
     "ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS text_normalized TEXT"
@@ -1293,4 +1302,48 @@ export async function removeQuoteFromCollection(collectionId: string, quoteId: s
   await pool.query(
     "DELETE FROM collection_quotes WHERE collection_id=$1 AND quote_id=$2", [collectionId, quoteId]
   );
+}
+
+// ─────────────────────────────────────────────────────────────────────────────
+// QUOTE VIEWS (internal counter — see the dedup guard in server.ts)
+// ─────────────────────────────────────────────────────────────────────────────
+
+/** Upsert +1. Callers fire-and-forget this — it must never block a page render. */
+export async function incrementQuoteView(quoteId: string): Promise<void> {
+  await pool.query(
+    `INSERT INTO quote_views (quote_id, view_count, updated_at)
+     VALUES ($1, 1, now())
+     ON CONFLICT (quote_id)
+     DO UPDATE SET view_count = quote_views.view_count + 1, updated_at = now()`,
+    [quoteId]
+  );
+}
+
+export interface TopViewedRow {
+  quote_id: string;
+  view_count: number;
+  updated_at: string;
+  slug: string | null;
+  text: string | null;
+  author: string | null;
+  likes: number | null;
+  bookmarks: number | null;
+  status: string | null;
+}
+
+// LEFT JOIN so rows whose quote_id belongs to a static seed quote still come
+// back (with null quote columns) — the caller fills those in from the seed
+// array, which lives outside the database.
+export async function getTopViewedQuotes(limit = 50): Promise<TopViewedRow[]> {
+  const { rows } = await pool.query<TopViewedRow>(
+    `SELECT v.quote_id, v.view_count, v.updated_at,
+            rq.slug, rq.text, rq.author, rq.likes, rq.bookmarks, rq.status
+       FROM quote_views v
+       LEFT JOIN runtime_quotes rq ON rq.id = v.quote_id
+      WHERE rq.id IS NULL OR rq.status = 'published'
+      ORDER BY v.view_count DESC, v.updated_at DESC
+      LIMIT $1`,
+    [Math.min(500, Math.max(1, limit))]
+  );
+  return rows;
 }
