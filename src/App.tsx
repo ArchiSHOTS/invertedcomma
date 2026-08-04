@@ -8,6 +8,9 @@ import { Search, X, Layers, LayoutGrid, BookOpen, RefreshCw, Library } from "luc
 
 import SiteHeader from "./components/SiteHeader";
 import HeroSection from "./components/HeroSection";
+import TopicMosaic from "./components/TopicMosaic";
+import TrendingQuotes from "./components/TrendingQuotes";
+import HomeCTA from "./components/HomeCTA";
 import SiteFooter from "./components/SiteFooter";
 import SEO from "./components/SEO";
 import SwipeDeck from "./components/SwipeDeck";
@@ -136,6 +139,8 @@ function DesktopTabs({
 function HomePage() {
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [tags, setTags] = useState<{ name: string; count: number }[]>([]);
+  // Real archive size for the hero — never a hardcoded figure.
+  const [totalQuotes, setTotalQuotes] = useState(0);
   const [searchTerm, setSearchTerm] = useState("");
   const [activeView, setActiveView] = useState<"deck" | "grid" | "collections">("deck");
   const [searchParams] = useSearchParams();
@@ -165,6 +170,8 @@ function HomePage() {
       ]);
       setQuotes(qRes.quotes || []);
       setTags(tags);
+      // Only trust `total` from an unfiltered fetch — a search narrows it.
+      if (!term && !tag && typeof qRes.total === "number") setTotalQuotes(qRes.total);
     } catch (e) {
       console.error("Failed to load data:", e);
     } finally {
@@ -213,10 +220,20 @@ function HomePage() {
     />
     <div className="min-h-screen bg-[#FBF9F6] flex flex-col">
       <SiteHeader />
-      <HeroSection quotes={quotes} onShareCard={(q) => setShareCardQuote(q)} />
+      <HeroSection
+        quotes={quotes}
+        totalQuotes={totalQuotes}
+        totalTopics={topTags.length}
+        savedQuoteIds={savedQuoteIds}
+        onToggleBookmark={handleToggleBookmark}
+        onShareCard={(q) => setShareCardQuote(q)}
+      />
+
+      {/* Discovery by topic — sits above the search/filter browser below. */}
+      <TopicMosaic tags={tags} quotes={quotes} />
 
       {/* ── Explore section ─────────────────────────────────────── */}
-      <main id="explore" className="flex-1 max-w-6xl w-full mx-auto px-4 md:px-8 pt-10 pb-28 md:pb-12">
+      <main id="explore" className="flex-1 max-w-6xl w-full mx-auto px-4 md:px-8 pt-16 md:pt-24 pb-28 md:pb-12 scroll-mt-20">
 
         {/* Section heading — centered */}
         <div className="text-center mb-7">
@@ -339,6 +356,15 @@ function HomePage() {
           </>
         )}
       </main>
+
+      {/* Most-loved quotes + closing CTA. Hidden while the browser above is
+          filtered, so a search result page stays focused on the search. */}
+      {!isFiltered && (
+        <>
+          <TrendingQuotes quotes={quotes} />
+          <HomeCTA />
+        </>
+      )}
 
       {/* Mobile bottom nav */}
       <MobileNav activeView={activeView} setActiveView={setActiveView} savedCount={savedQuoteIds.length} />
