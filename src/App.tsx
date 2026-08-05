@@ -35,8 +35,6 @@ import CookieConsent from "./components/CookieConsent";
 function HomePage() {
   const [quotes, setQuotes] = useState<Quote[]>([]);
   const [tags, setTags] = useState<{ name: string; count: number }[]>([]);
-  // Real archive size for the hero — never a hardcoded figure.
-  const [totalQuotes, setTotalQuotes] = useState(0);
 
   const { savedIds: savedQuoteIds, toggle: handleToggleBookmark } = useBookmarks();
   const [shareCardQuote, setShareCardQuote] = useState<Quote | null>(null);
@@ -50,14 +48,11 @@ function HomePage() {
         const [qRes, tagList] = await Promise.all([fetchQuotesList({ limit: 100 }), fetchTagsIndex()]);
         setQuotes(qRes.quotes || []);
         setTags(tagList);
-        if (typeof qRes.total === "number") setTotalQuotes(qRes.total);
       } catch (e) {
         console.error("Failed to load data:", e);
       }
     })();
   }, []);
-
-  const topTags = [...tags].sort((a, b) => b.count - a.count).filter((t) => t.count > 0);
 
   return (
     <>
@@ -70,8 +65,6 @@ function HomePage() {
       <SiteHeader />
       <HeroSection
         quotes={quotes}
-        totalQuotes={totalQuotes}
-        totalTopics={topTags.length}
         savedQuoteIds={savedQuoteIds}
         onToggleBookmark={handleToggleBookmark}
         onShareCard={(q) => setShareCardQuote(q)}

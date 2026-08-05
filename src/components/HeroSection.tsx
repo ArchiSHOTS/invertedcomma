@@ -5,10 +5,6 @@ import { Quote } from "../types";
 
 interface HeroSectionProps {
   quotes: Quote[];
-  /** Total published quotes — shown as real social proof, never a made-up figure. */
-  totalQuotes?: number;
-  /** Number of topics/categories, from the same facets call. */
-  totalTopics?: number;
   savedQuoteIds?: string[];
   onToggleBookmark?: (id: string) => void;
   onShareCard?: (quote: Quote) => void;
@@ -17,7 +13,7 @@ interface HeroSectionProps {
 const ROTATE_MS = 7000;
 
 export default function HeroSection({
-  quotes, totalQuotes, totalTopics, savedQuoteIds = [], onToggleBookmark, onShareCard,
+  quotes, savedQuoteIds = [], onToggleBookmark, onShareCard,
 }: HeroSectionProps) {
   const [idx, setIdx] = useState(0);
   const [paused, setPaused] = useState(false);
@@ -97,14 +93,11 @@ export default function HeroSection({
             </button>
           </div>
 
-          {/* Real counts only — no invented member numbers. */}
-          {!!totalQuotes && (
-            <p className="mt-8 text-xs text-white/50">
-              <strong className="text-white/85 font-semibold">{totalQuotes.toLocaleString()}</strong> quotes
-              {!!totalTopics && <> across <strong className="text-white/85 font-semibold">{totalTopics}</strong> topics</>}
-              {" "}· with context, counterpoints &amp; sources
-            </p>
-          )}
+          {/* Positions on depth rather than volume — no counts, so this never
+              undersells the archive while it's still growing. */}
+          <p className="mt-8 text-xs text-white/50">
+            Quotes with a deep dive, context, sources and counterpoints
+          </p>
         </div>
 
         {/* ── Featured quote card ── */}
