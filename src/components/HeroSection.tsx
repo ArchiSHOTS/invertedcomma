@@ -109,13 +109,15 @@ export default function HeroSection({
 
         {/* ── Featured quote card ── */}
         <div className="relative">
+          {/* overflow-hidden so the accent rule clips to the card's radius —
+              without it the bar rounds its own corners over a square edge and
+              reads as a stray line. */}
           <div
-            className="relative rounded-3xl border border-stone-200 bg-white p-7 sm:p-8 shadow-2xl shadow-black/25"
+            className="relative overflow-hidden rounded-3xl border border-stone-200 bg-white p-7 sm:p-8 shadow-2xl shadow-black/25"
             onMouseEnter={() => setPaused(true)}
             onMouseLeave={() => setPaused(false)}
           >
-            {/* top gradient rule */}
-            <span aria-hidden className="absolute inset-x-0 top-0 h-1 rounded-t-3xl bg-gradient-to-r from-[#3D5A3E] to-[#0F1F10]" />
+            <span aria-hidden className="absolute inset-x-0 top-0 h-[3px] bg-gradient-to-r from-[#3D5A3E] to-[#0F1F10]" />
 
             <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold uppercase tracking-[0.22em] text-[#3D5A3E] mb-5">
               <span className="w-1.5 h-1.5 rounded-full bg-[#3D5A3E] animate-pulse" />

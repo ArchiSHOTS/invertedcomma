@@ -163,7 +163,7 @@ export default function SiteFooter() {
             Navigate
           </p>
           <div className="flex flex-col gap-2.5 text-sm text-stone-400">
-            <a href="#explore"  className="hover:text-white transition-colors">Explore quotes</a>
+            <Link to="/explore" className="hover:text-white transition-colors">Explore quotes</Link>
             {/* TODO: add <Link to="/participate">Participate</Link> here (future phase) */}
             <Link to="/about"   className="hover:text-white transition-colors">About</Link>
             <Link to="/terms"   className="hover:text-white transition-colors">Terms of use</Link>
