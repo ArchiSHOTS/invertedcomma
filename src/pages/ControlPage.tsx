@@ -909,6 +909,19 @@ function QuotesTab() {
     setQuotes(prev => prev.map(q => q.id === id ? { ...q, status: "published" } : q));
   };
 
+  // Accept applies the suggested text; dismiss just clears the note. Either way
+  // the flag disappears from the row.
+  const handleAiFlag = async (id: string, action: "accept" | "dismiss") => {
+    const res = await fetch(`/api/admin/quotes/${id}/ai-flag/${action}`, {
+      method: "POST", headers: authHeaders(),
+    });
+    if (!res.ok) return;
+    const d = action === "accept" ? await res.json() : null;
+    setQuotes(prev => prev.map(q => q.id === id
+      ? { ...q, ...(d?.quote ? { text: d.quote.text } : {}), ai_flag_suggestion: null, ai_flag_reason: null } as any
+      : q));
+  };
+
   const handleReject = async (id: string) => {
     await fetch(`/api/admin/quotes/${id}/reject`, { method: "POST", headers: authHeaders() });
     setQuotes(prev => prev.map(q => q.id === id ? { ...q, status: "rejected" } : q));
@@ -1524,6 +1537,34 @@ function QuotesTab() {
                     )}
                     <StatusBadge status={q.status} />
                   </div>
+
+                  {/* Submission-time proofreading flag — surfaced inline so it's
+                      dealt with during normal review, not a separate queue. */}
+                  {(q as any).ai_flag_suggestion && (
+                    <div className="mt-2 rounded-xl border border-amber-200 bg-amber-50 p-2.5 space-y-1.5">
+                      <p className="text-[10px] font-bold uppercase tracking-wider text-amber-700 flex items-center gap-1">
+                        <AlertCircle className="w-3 h-3" /> Possible typo
+                        {(q as any).ai_flag_reason && (
+                          <span className="font-normal normal-case tracking-normal text-amber-600">· {(q as any).ai_flag_reason}</span>
+                        )}
+                      </p>
+                      <p className="font-serif italic text-xs text-stone-700">"{(q as any).ai_flag_suggestion}"</p>
+                      <div className="flex gap-1.5">
+                        <button
+                          onClick={() => handleAiFlag(q.id, "accept")}
+                          className="h-6 px-2.5 rounded-full bg-emerald-600 text-[10px] font-semibold text-white hover:bg-emerald-700 transition-colors"
+                        >
+                          Use this text
+                        </button>
+                        <button
+                          onClick={() => handleAiFlag(q.id, "dismiss")}
+                          className="h-6 px-2.5 rounded-full border border-stone-300 text-[10px] font-semibold text-stone-500 hover:bg-white transition-colors"
+                        >
+                          Keep original
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
                 <div className="flex items-center gap-1.5 flex-shrink-0">
                   <a href={`/q/${q.slug}`} target="_blank" rel="noopener noreferrer"
@@ -3357,6 +3398,243 @@ function MonetisationTab() {
   );
 }
 
+// ── Proofreading tab ──────────────────────────────────────────────────────────
+interface AuditFlag {
+  quoteId: string;
+  originalText: string;
+  suggestedText: string;
+  reason: string;
+  slug: string | null;
+  author: string | null;
+  quoteStatus: string | null;
+}
+
+interface AuditStatus {
+  running: boolean;
+  processed: number;
+  flagged: number;
+  total: number;
+  failedBatches: number;
+  lastError: string;
+  unaudited: number;
+  counts: Record<string, number>;
+}
+
+/**
+ * Word-level diff so an admin can see exactly what would change rather than
+ * eyeballing two paragraphs — the whole risk here is accepting a "correction"
+ * to an author's real phrasing.
+ */
+function TextDiff({ original, suggested }: { original: string; suggested: string }) {
+  const a = original.split(/(\s+)/);
+  const b = suggested.split(/(\s+)/);
+  const changed = new Set<number>();
+  for (let i = 0; i < Math.max(a.length, b.length); i++) {
+    if (a[i] !== b[i]) changed.add(i);
+  }
+  return (
+    <div className="space-y-2">
+      <p className="font-serif text-sm leading-relaxed text-stone-700">
+        {a.map((w, i) => (
+          <span key={i} className={changed.has(i) && w.trim() ? "bg-rose-100 text-rose-800 rounded px-0.5 line-through" : ""}>{w}</span>
+        ))}
+      </p>
+      <p className="font-serif text-sm leading-relaxed text-stone-900">
+        {b.map((w, i) => (
+          <span key={i} className={changed.has(i) && w.trim() ? "bg-emerald-100 text-emerald-800 rounded px-0.5 font-semibold" : ""}>{w}</span>
+        ))}
+      </p>
+    </div>
+  );
+}
+
+function ProofreadingTab() {
+  const [flags, setFlags] = useState<AuditFlag[]>([]);
+  const [status, setStatus] = useState<AuditStatus | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [busy, setBusy] = useState<string | null>(null);
+  const [limit, setLimit] = useState(200);
+  const [sourceType, setSourceType] = useState("");
+  const [error, setError] = useState("");
+
+  const loadFlags = useCallback(() => {
+    setLoading(true);
+    fetch("/api/admin/quotes/audit/flags?status=pending", { headers: authHeaders() })
+      .then(r => r.json()).then(d => setFlags(d.flags || []))
+      .finally(() => setLoading(false));
+  }, []);
+
+  const loadStatus = useCallback(() => {
+    fetch("/api/admin/quotes/audit/status", { headers: authHeaders() })
+      .then(r => r.json()).then(setStatus).catch(() => {});
+  }, []);
+
+  useEffect(() => { loadFlags(); loadStatus(); }, [loadFlags, loadStatus]);
+
+  // Poll only while a run is in flight, then refresh the list once it ends.
+  useEffect(() => {
+    if (!status?.running) return;
+    const t = setInterval(async () => {
+      const r = await fetch("/api/admin/quotes/audit/status", { headers: authHeaders() });
+      const d = await r.json();
+      setStatus(d);
+      if (!d.running) loadFlags();
+    }, 3000);
+    return () => clearInterval(t);
+  }, [status?.running, loadFlags]);
+
+  const startAudit = async () => {
+    setError("");
+    const r = await fetch("/api/admin/quotes/audit", {
+      method: "POST", headers: authHeaders(),
+      body: JSON.stringify({ limit, sourceType: sourceType || undefined }),
+    });
+    const d = await r.json();
+    if (!r.ok) { setError(d.error || "Couldn't start the audit."); return; }
+    loadStatus();
+  };
+
+  const act = async (quoteId: string, action: "accept" | "dismiss") => {
+    setBusy(quoteId);
+    try {
+      await fetch(`/api/admin/quotes/audit/flags/${quoteId}/${action}`, {
+        method: "POST", headers: authHeaders(),
+      });
+      setFlags(prev => prev.filter(f => f.quoteId !== quoteId));
+      loadStatus();
+    } finally { setBusy(null); }
+  };
+
+  const pct = status?.total ? Math.round((status.processed / status.total) * 100) : 0;
+
+  return (
+    <div className="space-y-6">
+      <div>
+        <h2 className="text-xl font-bold text-stone-900">Proofreading</h2>
+        <p className="text-xs text-stone-500 mt-0.5">
+          AI-suggested typo fixes. Nothing is applied until you accept it.
+        </p>
+      </div>
+
+      <p className="text-[11px] text-stone-500 bg-amber-50 border border-amber-200 rounded-xl px-3 py-2 leading-relaxed">
+        Checks for typos and OCR errors only — not grammar, archaic spelling or dialect. Suggestions can
+        still be wrong: an author's real phrasing may look like a mistake. Read the diff before accepting.
+      </p>
+
+      {/* Run controls */}
+      <div className="bg-white border border-stone-200 rounded-2xl p-5 space-y-4">
+        <div className="flex flex-wrap items-end gap-3">
+          <div>
+            <label className="block text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1.5">Quotes to check</label>
+            <input
+              type="number" min={1} max={20000} value={limit}
+              onChange={e => setLimit(Math.max(1, Number(e.target.value) || 1))}
+              className="w-32 border border-stone-200 rounded-xl px-3 py-2 text-sm focus:outline-none focus:ring-2 focus:ring-stone-200"
+            />
+          </div>
+          <div>
+            <label className="block text-[10px] font-bold uppercase tracking-wider text-stone-400 mb-1.5">Source type</label>
+            <select
+              value={sourceType}
+              onChange={e => setSourceType(e.target.value)}
+              className="border border-stone-200 rounded-xl px-3 py-2 text-sm bg-white focus:outline-none focus:ring-2 focus:ring-stone-200"
+            >
+              <option value="">All</option>
+              {["wikiquote", "book", "speech", "essay", "article", "interview", "movie", "poem", "unknown"].map(s => (
+                <option key={s} value={s}>{s}</option>
+              ))}
+            </select>
+          </div>
+          <button
+            onClick={startAudit}
+            disabled={status?.running}
+            className="flex items-center gap-2 bg-stone-900 text-white rounded-full px-5 py-2 text-sm font-medium hover:bg-stone-700 disabled:opacity-50 transition-colors"
+          >
+            {status?.running ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <FileSearch className="w-3.5 h-3.5" />}
+            {status?.running ? "Running…" : "Run audit"}
+          </button>
+          {status && !status.running && (
+            <span className="text-xs text-stone-400">{status.unaudited.toLocaleString()} quotes never checked</span>
+          )}
+        </div>
+
+        {status?.running && (
+          <div className="space-y-1.5">
+            <div className="h-1.5 rounded-full bg-stone-100 overflow-hidden">
+              <div className="h-full bg-stone-900 transition-all" style={{ width: `${pct}%` }} />
+            </div>
+            <p className="text-xs text-stone-500">
+              {status.processed}/{status.total} checked · {status.flagged} flagged
+              {status.failedBatches > 0 && <span className="text-amber-600"> · {status.failedBatches} batch(es) failed, will retry next run</span>}
+            </p>
+          </div>
+        )}
+
+        {error && <p className="text-xs text-rose-600 flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5" />{error}</p>}
+        {!status?.running && status?.lastError && (
+          <p className="text-xs text-amber-600 flex items-center gap-1.5"><AlertCircle className="w-3.5 h-3.5" />Last run: {status.lastError}</p>
+        )}
+      </div>
+
+      {/* Flags */}
+      <div className="flex items-center justify-between">
+        <h3 className="text-xs font-bold uppercase tracking-wider text-stone-400">
+          Suggestions <span className="font-normal normal-case text-stone-300">({flags.length})</span>
+        </h3>
+        <button onClick={loadFlags} className="flex items-center gap-1.5 h-8 px-3 border border-stone-300 text-xs text-stone-600 rounded-full hover:bg-stone-50 transition-colors">
+          <RefreshCw className="w-3 h-3" /> Refresh
+        </button>
+      </div>
+
+      {loading ? (
+        <div className="space-y-3">{[...Array(3)].map((_, i) => <div key={i} className="h-28 bg-stone-100 rounded-2xl animate-pulse" />)}</div>
+      ) : flags.length === 0 ? (
+        <div className="text-center py-16 bg-white border border-stone-200 rounded-2xl">
+          <CheckCircle className="w-8 h-8 text-stone-200 mx-auto mb-3" />
+          <p className="text-sm text-stone-400">No pending suggestions.</p>
+          <p className="text-xs text-stone-300 mt-1">Run an audit above to check more quotes.</p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {flags.map(f => (
+            <div key={f.quoteId} className="bg-white border border-stone-200 rounded-2xl p-5">
+              <div className="flex items-start justify-between gap-3 mb-3">
+                <div className="min-w-0">
+                  <p className="text-xs font-semibold text-stone-700">{f.author || "Unknown"}</p>
+                  {f.reason && <p className="text-[11px] text-stone-400 mt-0.5">{f.reason}</p>}
+                </div>
+                <div className="flex items-center gap-2 flex-shrink-0">
+                  {f.slug && (
+                    <a href={`/q/${f.slug}`} target="_blank" rel="noreferrer"
+                      className="w-7 h-7 rounded-full border border-stone-200 flex items-center justify-center text-stone-400 hover:text-stone-700 transition-colors" title="View quote">
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                  <button
+                    onClick={() => act(f.quoteId, "dismiss")}
+                    disabled={busy === f.quoteId}
+                    className="h-8 px-3 rounded-full border border-stone-200 text-xs font-semibold text-stone-500 hover:bg-stone-50 disabled:opacity-50 transition-colors"
+                  >
+                    Dismiss
+                  </button>
+                  <button
+                    onClick={() => act(f.quoteId, "accept")}
+                    disabled={busy === f.quoteId}
+                    className="h-8 px-3 rounded-full bg-emerald-600 text-xs font-semibold text-white hover:bg-emerald-700 disabled:opacity-50 transition-colors"
+                  >
+                    Accept fix
+                  </button>
+                </div>
+              </div>
+              <TextDiff original={f.originalText} suggested={f.suggestedText} />
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
 // ── Top quotes tab ────────────────────────────────────────────────────────────
 interface TopQuote {
   id: string;
@@ -3523,12 +3801,13 @@ function TopQuotesTab() {
   );
 }
 
-type Tab = "overview" | "quotes" | "top" | "social" | "authors" | "sources" | "tags" | "users" | "discussions" | "subscribers" | "ai" | "monetisation";
+type Tab = "overview" | "quotes" | "top" | "proofreading" | "social" | "authors" | "sources" | "tags" | "users" | "discussions" | "subscribers" | "ai" | "monetisation";
 
 const TABS: { key: Tab; label: string; Icon: React.ElementType; adminOnly?: boolean }[] = [
   { key: "overview",      label: "Overview",      Icon: LayoutDashboard },
   { key: "quotes",        label: "Quotes",        Icon: QuoteIcon },
   { key: "top",           label: "Top Quotes",    Icon: BarChart2 },
+  { key: "proofreading",  label: "Proofreading",  Icon: FileSearch },
   { key: "social",        label: "Social Content", Icon: ImageIcon },
   { key: "authors",       label: "Authors",       Icon: Users },
   { key: "sources",       label: "Sources",       Icon: BookOpen },
@@ -3676,6 +3955,7 @@ export default function ControlPage() {
           {activeTab === "overview"     && <OverviewTab />}
           {activeTab === "quotes"       && <QuotesTab />}
           {activeTab === "top"          && <TopQuotesTab />}
+          {activeTab === "proofreading" && <ProofreadingTab />}
           {activeTab === "social"       && <SocialContentTab />}
           {activeTab === "authors"      && <AuthorsTab />}
           {activeTab === "sources"      && <SourcesTab />}

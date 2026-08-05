@@ -55,6 +55,8 @@ import {
   incrementQuoteView, getTopViewedQuotes,
   getAdPlacements, createAdPlacement, updateAdPlacement, deleteAdPlacement,
   getActiveAdForQuote, incrementAdImpression, recordAdClick, type DbAdPlacement,
+  getQuotesToAudit, countQuotesToAudit, upsertAuditFlag, getAuditFlags,
+  getAuditFlagCounts, getAuditFlag, setAuditFlagStatus, clearQuoteAiFlag,
   getCollections, getPublicCollections, getCollectionById, getPublicCollectionById, createCollection,
   updateCollection, deleteCollection, addQuoteToCollection, removeQuoteFromCollection,
   type DbCollection,
@@ -653,6 +655,117 @@ Rules:
   }
 }
 
+// ── Proofreading ──────────────────────────────────────────────────────────────
+// Deliberately conservative. A quote is primary-source text: archaic spelling,
+// dialect, non-standard punctuation and odd grammar are usually the author's,
+// not errors. Only unambiguous typos and OCR/transcription damage should flag,
+// and anything uncertain must come back clean — a false positive here invites
+// an admin to "correct" a real quotation.
+const PROOFREAD_RULES = `Check ONLY for typos, spelling errors, and obvious OCR/transcription mistakes.
+Do NOT correct grammar style, archaic spelling, dialect, regional spelling (e.g. British vs American),
+poetic or unconventional punctuation, capitalisation choices, or anything that could plausibly be an
+intentional stylistic choice by the original author. Do not rephrase, modernise, shorten or improve.
+If you are not certain it is a mistake, return hasIssue false.`;
+
+interface ProofreadResult { id: string; hasIssue: boolean; suggestedText: string; reason: string; }
+
+/** Runs one batch through the model. Throws on AI failure — callers decide. */
+async function proofreadBatch(items: { id: string; text: string }[]): Promise<ProofreadResult[]> {
+  const prompt = `You are proofreading quotations for a quote archive.
+
+${PROOFREAD_RULES}
+
+Quotes:
+${JSON.stringify(items.map(q => ({ id: q.id, text: q.text })), null, 1)}
+
+Return ONLY a JSON array, one object per quote, no commentary:
+[{"id":"<the id>","hasIssue":true|false,"suggestedText":"<full corrected text, or the original unchanged>","reason":"<short reason, empty if no issue>"}]`;
+
+  const res = await generateWithFallback(prompt, { temperature: 0, responseMimeType: "application/json" });
+  const parsed = extractJsonArray((res.text || "").trim());
+
+  return parsed
+    .filter((p: any) => p && typeof p.id === "string")
+    .map((p: any) => ({
+      id: p.id,
+      hasIssue: !!p.hasIssue,
+      suggestedText: typeof p.suggestedText === "string" ? p.suggestedText : "",
+      reason: typeof p.reason === "string" ? p.reason.slice(0, 500) : "",
+    }));
+}
+
+// ── Bulk audit job ────────────────────────────────────────────────────────────
+// Long-running and manually triggered, so it follows the Wikiquote import
+// pattern: fire-and-forget with a polled status object rather than a request
+// that hangs for minutes.
+const AUDIT_BATCH_SIZE = 20;
+
+const auditStatus = {
+  running: false,
+  processed: 0,
+  flagged: 0,
+  total: 0,
+  failedBatches: 0,
+  startedAt: null as string | null,
+  finishedAt: null as string | null,
+  lastError: "" as string,
+};
+
+async function runQuoteAudit(opts: { limit: number; sourceType?: string }) {
+  auditStatus.running = true;
+  auditStatus.processed = 0;
+  auditStatus.flagged = 0;
+  auditStatus.failedBatches = 0;
+  auditStatus.startedAt = new Date().toISOString();
+  auditStatus.finishedAt = null;
+  auditStatus.lastError = "";
+
+  try {
+    const pending = await countQuotesToAudit(opts.sourceType);
+    auditStatus.total = Math.min(opts.limit, pending);
+
+    while (auditStatus.processed < auditStatus.total) {
+      const remaining = auditStatus.total - auditStatus.processed;
+      const batch = await getQuotesToAudit(Math.min(AUDIT_BATCH_SIZE, remaining), opts.sourceType);
+      if (!batch.length) break;
+
+      try {
+        const results = await proofreadBatch(batch);
+        const byId = new Map(results.map(r => [r.id, r]));
+
+        for (const q of batch) {
+          const r = byId.get(q.id);
+          // A genuine issue needs a suggestion that actually differs. Anything
+          // else is recorded as clean so a re-run skips it.
+          const changed = !!r?.hasIssue && !!r.suggestedText && r.suggestedText.trim() !== q.text.trim();
+          await upsertAuditFlag({
+            quoteId: q.id,
+            originalText: q.text,
+            suggestedText: changed ? r!.suggestedText.trim() : q.text,
+            reason: changed ? r!.reason : "",
+          });
+          if (changed) auditStatus.flagged++;
+        }
+      } catch (e: any) {
+        // One bad batch must not kill the run. The rows stay unaudited and get
+        // picked up by the next pass rather than being marked clean.
+        auditStatus.failedBatches++;
+        auditStatus.lastError = e?.message || "batch failed";
+        console.warn("[audit] batch failed:", e?.message);
+      }
+
+      auditStatus.processed += batch.length;
+    }
+  } catch (e: any) {
+    auditStatus.lastError = e?.message || "audit failed";
+    console.error("[audit] run failed:", e?.message);
+  } finally {
+    auditStatus.running = false;
+    auditStatus.finishedAt = new Date().toISOString();
+    console.log(`[audit] done — ${auditStatus.processed} checked, ${auditStatus.flagged} flagged, ${auditStatus.failedBatches} failed batches`);
+  }
+}
+
 // ── Author AI generation ──────────────────────────────────────────────────────
 function authorSlug(name: string): string {
   return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
@@ -1212,6 +1325,23 @@ app.post("/api/quotes/submit", authMiddleware, validate(QuoteSubmitSchema), asyn
     });
   }
 
+  // Advisory typo check. Never blocks the submission: if the AI is unconfigured,
+  // slow or erroring, the quote is created without a flag and the admin reviews
+  // it as normal. A user's submission must not fail because a check failed.
+  let aiFlagSuggestion: string | null = null;
+  let aiFlagReason: string | null = null;
+  if (aiReady()) {
+    try {
+      const [r] = await proofreadBatch([{ id: "submitted", text }]);
+      if (r?.hasIssue && r.suggestedText && r.suggestedText.trim() !== text.trim()) {
+        aiFlagSuggestion = r.suggestedText.trim();
+        aiFlagReason = r.reason;
+      }
+    } catch (e: any) {
+      console.warn("[proofread] submission check failed (continuing):", e?.message);
+    }
+  }
+
   const newQuote = await createRuntimeQuote({
     id:         `q_${Date.now()}`,
     slug:       slugify(text, author),
@@ -1225,6 +1355,8 @@ app.post("/api/quotes/submit", authMiddleware, validate(QuoteSubmitSchema), asyn
     sourceType: "unknown",
     status:     "pending",
     submittedBy:req.userId,
+    aiFlagSuggestion,
+    aiFlagReason,
   });
   await addSubmittedQuoteId(req.userId, newQuote.id);
 
@@ -1855,7 +1987,13 @@ app.get("/api/admin/quotes", adminMiddleware, async (req, res) => {
     page, limit, status, sourceType, category, search,
   });
   res.json({
-    quotes: result.quotes.map(normalizeDbRow),
+    // normalizeDbRow returns a fixed public shape, so the moderation-only
+    // proofreading flags are re-attached here rather than being dropped.
+    quotes: result.quotes.map((r: any) => ({
+      ...normalizeDbRow(r),
+      ai_flag_suggestion: r.ai_flag_suggestion ?? null,
+      ai_flag_reason: r.ai_flag_reason ?? null,
+    })),
     total: result.total,
     page: result.page,
     limit: result.limit,
@@ -1891,6 +2029,82 @@ app.get("/api/admin/quotes/top", adminMiddleware, async (req, res) => {
   });
 
   res.json({ quotes, total: quotes.length });
+});
+
+// ── Admin: Proofreading ──────────────────────────────────────────────────────
+
+app.post("/api/admin/quotes/audit", adminMiddleware, async (req: any, res) => {
+  if (!aiReady()) return res.status(503).json({ error: "No AI provider configured." });
+  if (auditStatus.running) return res.status(409).json({ error: "An audit is already running.", status: auditStatus });
+
+  const limit = Math.min(20000, Math.max(1, Number(req.body?.limit) || 200));
+  const sourceType = typeof req.body?.sourceType === "string" && req.body.sourceType
+    ? req.body.sourceType : undefined;
+
+  // Fire and forget — the admin UI polls /audit/status.
+  runQuoteAudit({ limit, sourceType })
+    .catch(e => console.error("[audit] unhandled:", e?.message));
+
+  res.status(202).json({ started: true, limit, sourceType: sourceType ?? null });
+});
+
+app.get("/api/admin/quotes/audit/status", adminMiddleware, async (_req, res) => {
+  const [counts, remaining] = await Promise.all([getAuditFlagCounts(), countQuotesToAudit()]);
+  res.json({ ...auditStatus, counts, unaudited: remaining });
+});
+
+app.get("/api/admin/quotes/audit/flags", adminMiddleware, async (req, res) => {
+  const status = typeof req.query.status === "string" ? req.query.status : "pending";
+  const flags = await getAuditFlags(status);
+  res.json({
+    flags: flags.map(f => ({
+      quoteId: f.quote_id,
+      originalText: f.original_text,
+      suggestedText: f.suggested_text,
+      reason: f.reason,
+      status: f.status,
+      createdAt: f.created_at,
+      slug: f.slug,
+      author: f.author,
+      quoteStatus: f.quote_status,
+    })),
+  });
+});
+
+// Accepting is the only path that mutates a quote — never the audit itself.
+app.post("/api/admin/quotes/audit/flags/:quoteId/accept", adminMiddleware, async (req, res) => {
+  const flag = await getAuditFlag(req.params.quoteId);
+  if (!flag) return res.status(404).json({ error: "Flag not found" });
+
+  const updated = await updateRuntimeQuote(req.params.quoteId, { text: flag.suggested_text });
+  if (!updated) return res.status(404).json({ error: "Quote not found" });
+
+  await setAuditFlagStatus(req.params.quoteId, "accepted");
+  res.json({ ok: true, quote: normalizeDbRow(updated) });
+});
+
+app.post("/api/admin/quotes/audit/flags/:quoteId/dismiss", adminMiddleware, async (req, res) => {
+  const ok = await setAuditFlagStatus(req.params.quoteId, "dismissed");
+  if (!ok) return res.status(404).json({ error: "Flag not found" });
+  res.json({ ok: true });
+});
+
+// Submission-time flag on a single quote — accept the suggestion, or clear it.
+app.post("/api/admin/quotes/:id/ai-flag/accept", adminMiddleware, async (req, res) => {
+  const q = await getRuntimeQuoteBySlug(req.params.id);
+  if (!q) return res.status(404).json({ error: "Quote not found" });
+  if (!q.ai_flag_suggestion) return res.status(400).json({ error: "No suggestion on this quote" });
+
+  const updated = await updateRuntimeQuote(q.id, { text: q.ai_flag_suggestion });
+  await clearQuoteAiFlag(q.id);
+  res.json({ ok: true, quote: updated ? normalizeDbRow(updated) : null });
+});
+
+app.post("/api/admin/quotes/:id/ai-flag/dismiss", adminMiddleware, async (req, res) => {
+  const q = await getRuntimeQuoteBySlug(req.params.id);
+  if (!q) return res.status(404).json({ error: "Quote not found" });
+  await clearQuoteAiFlag(q.id);
+  res.json({ ok: true });
 });
 
 // ── Admin: Monetisation (ad placements) ──────────────────────────────────────

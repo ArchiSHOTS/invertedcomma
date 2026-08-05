@@ -66,6 +66,9 @@ CREATE TABLE IF NOT EXISTS runtime_quotes (
 );
 -- Migration for existing databases (idempotent):
 ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS text_normalized TEXT;
+-- Submission-time proofreading flags, surfaced during approve/reject review:
+ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS ai_flag_suggestion TEXT;
+ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS ai_flag_reason TEXT;
 CREATE INDEX IF NOT EXISTS runtime_quotes_text_trgm_idx
   ON runtime_quotes USING gin (text_normalized gin_trgm_ops);
 
@@ -149,6 +152,18 @@ CREATE TABLE IF NOT EXISTS collection_quotes (
   added_at      TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (collection_id, quote_id)
 );
+
+-- ── Proofreading flags ───────────────────────────────────────────────────────
+-- Advisory only: nothing is applied to a quote without an admin accepting it.
+CREATE TABLE IF NOT EXISTS quote_audit_flags (
+  quote_id       TEXT PRIMARY KEY,
+  original_text  TEXT NOT NULL,
+  suggested_text TEXT NOT NULL,
+  reason         TEXT NOT NULL DEFAULT '',
+  status         TEXT NOT NULL DEFAULT 'pending',  -- 'pending' | 'accepted' | 'dismissed'
+  created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS quote_audit_flags_status_idx ON quote_audit_flags(status);
 
 -- ── Quote views (internal counter, separate from GA4) ────────────────────────
 -- quote_id has no FK — it may reference a runtime_quotes row or a static seed

@@ -289,6 +289,25 @@ export async function runMigrations() {
     "CREATE INDEX IF NOT EXISTS ad_placement_quotes_quote_idx ON ad_placement_quotes(quote_id)"
   );
 
+  // Proofreading. Flags are advisory only — nothing is applied to a quote
+  // without an admin accepting it, because a real author's phrasing can easily
+  // look "wrong" to a model.
+  await pool.query(`CREATE TABLE IF NOT EXISTS quote_audit_flags (
+    quote_id       TEXT PRIMARY KEY,
+    original_text  TEXT NOT NULL,
+    suggested_text TEXT NOT NULL,
+    reason         TEXT NOT NULL DEFAULT '',
+    status         TEXT NOT NULL DEFAULT 'pending',
+    created_at     TIMESTAMPTZ NOT NULL DEFAULT now()
+  )`);
+  await pool.query(
+    "CREATE INDEX IF NOT EXISTS quote_audit_flags_status_idx ON quote_audit_flags(status)"
+  );
+  // Submission-time typo check — kept on the quote row so it shows up in the
+  // existing approve/reject review rather than a separate queue.
+  await pool.query("ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS ai_flag_suggestion TEXT");
+  await pool.query("ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS ai_flag_reason TEXT");
+
   // Dedup support for free-text favourites and submissions.
   await pool.query(
     "ALTER TABLE runtime_quotes ADD COLUMN IF NOT EXISTS text_normalized TEXT"
@@ -707,8 +726,11 @@ export async function getAllRuntimeQuotesPaginated(opts: AdminQuotesQuery = {}) 
     params
   );
   const total = countRes.rows[0]?.n ?? 0;
+  // ai_flag_* is added here rather than to LIST_COLS: the moderation queue needs
+  // it, but LIST_COLS also feeds the public snapshot, where an internal
+  // proofreading note has no business being served.
   const { rows } = await pool.query(
-    `SELECT ${LIST_COLS} FROM runtime_quotes ${whereSql}
+    `SELECT ${LIST_COLS}, ai_flag_suggestion, ai_flag_reason FROM runtime_quotes ${whereSql}
      ORDER BY created_at DESC LIMIT $${i++} OFFSET $${i++}`,
     [...params, limit, offset]
   );
@@ -789,12 +811,12 @@ export async function getRuntimeQuoteEnrichment(idOrSlug: string) {
 export async function createRuntimeQuote(q: any) {
   const { rows } = await pool.query(
     `INSERT INTO runtime_quotes
-     (id, slug, text, author, source, source_url, year, category, context, tags, source_type, status, submitted_by, text_normalized)
-     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) RETURNING *`,
+     (id, slug, text, author, source, source_url, year, category, context, tags, source_type, status, submitted_by, text_normalized, ai_flag_suggestion, ai_flag_reason)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING *`,
     [q.id, q.slug, q.text, q.author, q.source ?? null, q.sourceUrl ?? null,
      q.year ?? null, q.category ?? null, q.context ?? null,
      q.tags ?? [], q.sourceType ?? "book", q.status ?? "pending", q.submittedBy ?? null,
-     normalizeQuoteText(q.text)]
+     normalizeQuoteText(q.text), q.aiFlagSuggestion ?? null, q.aiFlagReason ?? null]
   );
   invalidateRuntimeQuotesCache();
   return rows[0];
@@ -1366,6 +1388,116 @@ export interface TopViewedRow {
 // LEFT JOIN so rows whose quote_id belongs to a static seed quote still come
 // back (with null quote columns) — the caller fills those in from the seed
 // array, which lives outside the database.
+// ─────────────────────────────────────────────────────────────────────────────
+// PROOFREADING (advisory flags — never auto-applied)
+// ─────────────────────────────────────────────────────────────────────────────
+
+export interface DbAuditFlag {
+  quote_id: string;
+  original_text: string;
+  suggested_text: string;
+  reason: string;
+  status: string;
+  created_at: string;
+}
+
+/** Rows the audit still needs to look at, oldest first. */
+export async function getQuotesToAudit(limit: number, sourceType?: string) {
+  const params: any[] = [];
+  const where: string[] = ["rq.status <> 'rejected'"];
+  if (sourceType) { params.push(sourceType); where.push(`rq.source_type = $${params.length}`); }
+  params.push(limit);
+  const { rows } = await pool.query<{ id: string; text: string }>(
+    `SELECT rq.id, rq.text FROM runtime_quotes rq
+       LEFT JOIN quote_audit_flags f ON f.quote_id = rq.id
+      WHERE ${where.join(" AND ")} AND f.quote_id IS NULL
+      ORDER BY rq.created_at ASC
+      LIMIT $${params.length}`,
+    params
+  );
+  return rows;
+}
+
+/** Count of not-yet-audited quotes, for progress reporting. */
+export async function countQuotesToAudit(sourceType?: string): Promise<number> {
+  const params: any[] = [];
+  const where: string[] = ["rq.status <> 'rejected'"];
+  if (sourceType) { params.push(sourceType); where.push(`rq.source_type = $${params.length}`); }
+  const { rows } = await pool.query<{ n: string }>(
+    `SELECT COUNT(*) n FROM runtime_quotes rq
+       LEFT JOIN quote_audit_flags f ON f.quote_id = rq.id
+      WHERE ${where.join(" AND ")} AND f.quote_id IS NULL`,
+    params
+  );
+  return parseInt(rows[0].n, 10) || 0;
+}
+
+/**
+ * Records one flag. Clean quotes are stored too (suggested === original) so a
+ * re-run doesn't re-spend tokens on text that's already been checked — the
+ * review UI only ever surfaces rows where the two differ.
+ */
+export async function upsertAuditFlag(f: {
+  quoteId: string; originalText: string; suggestedText: string; reason: string; status?: string;
+}): Promise<void> {
+  await pool.query(
+    `INSERT INTO quote_audit_flags (quote_id, original_text, suggested_text, reason, status)
+     VALUES ($1,$2,$3,$4,$5)
+     ON CONFLICT (quote_id) DO UPDATE SET
+       original_text=EXCLUDED.original_text, suggested_text=EXCLUDED.suggested_text,
+       reason=EXCLUDED.reason, status=EXCLUDED.status, created_at=now()`,
+    [f.quoteId, f.originalText, f.suggestedText, f.reason, f.status ?? "pending"]
+  );
+}
+
+/** Only rows where the model actually proposed a change. */
+export async function getAuditFlags(status = "pending"): Promise<(DbAuditFlag & {
+  slug: string | null; author: string | null; quote_status: string | null;
+})[]> {
+  const { rows } = await pool.query(
+    `SELECT f.*, rq.slug, rq.author, rq.status AS quote_status
+       FROM quote_audit_flags f
+       LEFT JOIN runtime_quotes rq ON rq.id = f.quote_id
+      WHERE f.status = $1 AND f.suggested_text <> f.original_text
+      ORDER BY f.created_at DESC
+      LIMIT 500`,
+    [status]
+  );
+  return rows;
+}
+
+export async function getAuditFlagCounts(): Promise<Record<string, number>> {
+  const { rows } = await pool.query<{ status: string; n: number }>(
+    `SELECT status, COUNT(*)::int n FROM quote_audit_flags
+      WHERE suggested_text <> original_text GROUP BY status`
+  );
+  const out: Record<string, number> = {};
+  for (const r of rows) out[r.status] = r.n;
+  return out;
+}
+
+export async function getAuditFlag(quoteId: string): Promise<DbAuditFlag | null> {
+  const { rows } = await pool.query<DbAuditFlag>(
+    "SELECT * FROM quote_audit_flags WHERE quote_id=$1", [quoteId]
+  );
+  return rows[0] ?? null;
+}
+
+export async function setAuditFlagStatus(quoteId: string, status: string): Promise<boolean> {
+  const { rowCount } = await pool.query(
+    "UPDATE quote_audit_flags SET status=$2 WHERE quote_id=$1", [quoteId, status]
+  );
+  return (rowCount ?? 0) > 0;
+}
+
+/** Clears a submission-time flag once an admin has dealt with it. */
+export async function clearQuoteAiFlag(quoteId: string): Promise<void> {
+  await pool.query(
+    "UPDATE runtime_quotes SET ai_flag_suggestion=NULL, ai_flag_reason=NULL WHERE id=$1",
+    [quoteId]
+  );
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // AD PLACEMENTS (monetisation)
 // ─────────────────────────────────────────────────────────────────────────────
