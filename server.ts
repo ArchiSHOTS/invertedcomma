@@ -3315,6 +3315,13 @@ let ogLogo: any = null; let ogLogoTried = false;
 async function getOgLogo() {
   if (ogLogoTried) return ogLogo;
   ogLogoTried = true;
+  // logo-outlined.svg = public/logo.svg with the "INVERTED" wordmark converted to
+  // outlines. SVG <text> can't use our registered fonts (the SVG renderer only
+  // sees system fonts, and the server has none), so the live text fell back to
+  // a serif and overlapped.
+  try { ogLogo = await loadImage(path.resolve(process.cwd(), "server-assets/logo-outlined.svg")); }
+  catch {}
+  if (ogLogo) return ogLogo;
   try { ogLogo = await loadImage(path.resolve(process.cwd(), "public/logo.svg")); }
   catch (e) { console.warn("[og] logo not loaded — using text fallback", e); }
   return ogLogo;
