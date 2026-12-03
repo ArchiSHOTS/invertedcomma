@@ -37,7 +37,7 @@ try {
 } catch { console.warn("[og] @napi-rs/canvas not available — OG images will 404"); }
 
 import {
-  drawQuoteCard, setCanvasFactory, setRenderScale,
+  drawQuoteCard, drawTextCard, setCanvasFactory, setRenderScale, type TextCardContent,
   FORMATS as CARD_FORMATS, THEMES as CARD_THEMES,
   type Format as CardFormat, type Theme as CardTheme,
 } from "./src/lib/quoteCard";
@@ -462,9 +462,30 @@ async function generateWithFallback(
   contents: string | any[],
   config: Record<string, any> = {},
 ): Promise<any> {
-  return aiConfig.provider === "openai"
-    ? generateOpenAI(contents, config)
-    : generateGemini(contents, config);
+  const primary = aiConfig.provider;
+  const run = (p: AIProvider) => p === "openai" ? generateOpenAI(contents, config) : generateGemini(contents, config);
+  try {
+    return await run(primary);
+  } catch (err: any) {
+    // If the selected provider is out of quota/credit or its key is rejected,
+    // fall back to the other provider when it has a key, instead of failing
+    // every Deep Dive / counterpoint on the site.
+    const other: AIProvider = primary === "openai" ? "gemini" : "openai";
+    const otherReady = other === "openai" ? !!openaiClient : !!geminiClient;
+    if (otherReady && (isQuotaError(err) || isAuthError(err))) {
+      console.warn(`[ai] ${primary} failed (${aiError(err).message}) — falling back to ${other}`);
+      try { return await run(other); }
+      catch (err2: any) { console.warn(`[ai] fallback ${other} also failed:`, err2?.message); }
+    }
+    throw err;
+  }
+}
+
+function isAuthError(err: any): boolean {
+  const raw = err?.message || "";
+  let code: number | undefined;
+  try { code = JSON.parse(raw).error?.code; } catch {}
+  return err?.status === 401 || code === 401 || /invalid_api_key|API key not valid|API_KEY_INVALID/i.test(raw);
 }
 
 async function generateGemini(contents: string | any[], config: Record<string, any>): Promise<any> {
@@ -533,6 +554,12 @@ async function generateOpenAI(contents: string | any[], config: Record<string, a
     // Normalise OpenAI's status onto the shape isQuotaError()/aiError() parse,
     // so quota/rate-limit handling is identical across providers.
     const code = err?.status || err?.code;
+    // 429 "insufficient_quota" = the OpenAI account has no credit left (billing),
+    // which is NOT a temporary rate limit — keep that distinction for the admin.
+    const errType = err?.code || err?.error?.code || err?.type || err?.error?.type;
+    if (code === 429 && /insufficient_quota/i.test(String(errType) + " " + (err?.message || ""))) {
+      throw new Error(JSON.stringify({ error: { code: 429, status: "INSUFFICIENT_QUOTA", provider: "openai" } }));
+    }
     if (code === 429 || code === 503) {
       throw new Error(JSON.stringify({ error: { code: Number(code) || 429 } }));
     }
@@ -555,6 +582,9 @@ function aiError(err: any): { status: number; message: string } {
   const raw = err?.message || "";
   let code: number | undefined;
   try { code = JSON.parse(raw).error?.code; } catch {}
+  if (/INSUFFICIENT_QUOTA/.test(raw)) {
+    return { status: 429, message: "The OpenAI account is out of credit. Add billing at platform.openai.com, or switch the AI provider to Gemini." };
+  }
   if (isQuotaError(err)) {
     return { status: 429, message: "Our AI has reached today's usage limit. Please try again later." };
   }
@@ -2670,7 +2700,11 @@ app.put("/api/admin/ai-config", adminMiddleware, validate(AIConfigSchema), async
 app.post("/api/admin/ai-config/test", adminMiddleware, async (_req, res) => {
   if (!aiReady()) return res.json({ ok: false, provider: aiConfig.provider, reason: `No API key set for ${aiConfig.provider}.` });
   try {
-    const r = await generateWithFallback("Reply with exactly: OK", { temperature: 0 });
+    // Test the SELECTED provider only (no cross-provider fallback), so the admin
+    // sees whether this provider/key actually works.
+    const r = aiConfig.provider === "openai"
+      ? await generateOpenAI("Reply with exactly: OK", { temperature: 0 })
+      : await generateGemini("Reply with exactly: OK", { temperature: 0 });
     res.json({ ok: true, provider: aiConfig.provider, response: (r.text || "").trim().slice(0, 80) });
   } catch (err: any) {
     res.json({ ok: false, provider: aiConfig.provider, reason: aiError(err).message });
@@ -3202,6 +3236,14 @@ async function buildQuoteCardPng(quote: any, format: CardFormat, theme: CardThem
   return canvas.toBuffer("image/png");
 }
 
+async function buildTextCardPng(content: TextCardContent, format: CardFormat, theme: CardTheme): Promise<Buffer> {
+  if (!createCanvas) return Buffer.alloc(0);
+  const cfg = CARD_FORMATS[format];
+  const canvas = createCanvas(cfg.w, cfg.h);
+  drawTextCard(canvas, content, format, theme, await getOgLogo());
+  return canvas.toBuffer("image/png");
+}
+
 // Legacy cream link-preview card (kept as a fallback; og:image now uses the dark card).
 function buildQuoteOg(quote: { text: string; author: string; year?: number; tags?: string[]; category?: string }): Buffer {
   if (!createCanvas) return Buffer.alloc(0);
@@ -3320,14 +3362,43 @@ app.get("/api/og/card/:slug", async (req, res) => {
   const theme  = String(req.query.theme  || "green")  as CardTheme;
   if (!(format in CARD_FORMATS)) return res.status(400).json({ error: `format must be one of: ${Object.keys(CARD_FORMATS).join(", ")}` });
   if (!(theme in CARD_THEMES))   return res.status(400).json({ error: `theme must be one of: ${Object.keys(CARD_THEMES).join(", ")}` });
-  const cacheKey = `card:${req.params.slug}:${format}:${theme}`;
+  const card = String(req.query.card || "quote");
+  if (!["quote", "context", "author", "counterpoint"].includes(card)) {
+    return res.status(400).json({ error: "card must be one of: quote, context, author, counterpoint" });
+  }
+  const quote: any = await resolvePublishedQuote(req.params.slug);
+  if (!quote) return res.status(404).json({ error: "Quote not found" });
+
+  // Cards 2–4 use the bundle saved from the admin "Social Content" generator,
+  // so posting never re-calls the AI. Cache key includes its updated_at so a
+  // regenerated bundle shows up immediately.
+  let bundle: any = null;
+  if (card !== "quote") {
+    bundle = await getSocialContent(quote.id).catch(() => null);
+    if (!bundle && card !== "context") {
+      return res.status(404).json({ error: "No saved social bundle for this quote — generate it in Control panel → Quotes first." });
+    }
+  }
+  const cacheKey = `card:${req.params.slug}:${card}:${format}:${theme}:${bundle?.updated_at || ""}`;
   if (ogCache.has(cacheKey)) {
     res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
     return res.send(ogCache.get(cacheKey)!);
   }
-  const quote = await resolvePublishedQuote(req.params.slug);
-  if (!quote) return res.status(404).json({ error: "Quote not found" });
-  try { sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
+  try {
+    if (card === "quote") return sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey);
+    let content: TextCardContent | null = null;
+    if (card === "context") {
+      const ctx = (bundle?.context || quote.context || "").trim();
+      if (ctx) content = { kicker: "CONTEXT", body: ctx, bodyStyle: "serif" };
+    } else if (card === "author") {
+      content = { kicker: "ABOUT THE AUTHOR", heading: quote.author, subheading: bundle.author_line || "", body: bundle.author_bio || "", bodyStyle: "sans" };
+    } else {
+      const cp = (bundle.counterpoint || "").trim();
+      if (cp) content = { kicker: "COUNTERPOINT", body: cp, bodyStyle: "serif", bodyItalic: true };
+    }
+    if (!content) return res.status(404).json({ error: `This quote has no ${card} text yet.` });
+    sendOg(res, await buildTextCardPng(content, format, theme), cacheKey);
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/og/tag/:tag", (req, res) => {
