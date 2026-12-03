@@ -18,8 +18,29 @@ try {
   loadImage     = canvasMod.loadImage;
   GlobalFonts   = canvasMod.GlobalFonts;
   console.log("[og] @napi-rs/canvas loaded");
+  // Server has no Georgia / Helvetica / Arial (Linux). Register metric-compatible
+  // open fonts under those names so server-rendered cards match the browser ones:
+  // Gelasio ≈ Georgia, Arimo ≈ Arial / Helvetica Neue.
+  const fontDir = path.resolve(process.cwd(), "server-assets/fonts");
+  const reg = (file: string, family: string) => {
+    try { GlobalFonts.registerFromPath(path.join(fontDir, file), family); }
+    catch (e) { console.warn(`[og] font ${file} not registered`, e); }
+  };
+  for (const fam of ["Georgia", "Times New Roman", "serif"]) {
+    for (const f of ["gelasio-latin-400-normal", "gelasio-latin-400-italic", "gelasio-latin-700-normal", "gelasio-latin-700-italic"]) reg(`${f}.woff2`, fam);
+  }
+  for (const fam of ["Helvetica Neue", "Arial", "sans-serif"]) {
+    for (const f of ["arimo-latin-400-normal", "arimo-latin-700-normal"]) reg(`${f}.woff2`, fam);
+  }
+  // logo.svg sets its wordmark in Avenir; Nunito Sans is the closest open match.
+  for (const fam of ["Avenir", "Avenir-Roman"]) reg("nunito-sans-latin-400-normal.woff2", fam);
 } catch { console.warn("[og] @napi-rs/canvas not available — OG images will 404"); }
 
+import {
+  drawQuoteCard, setCanvasFactory, setRenderScale,
+  FORMATS as CARD_FORMATS, THEMES as CARD_THEMES,
+  type Format as CardFormat, type Theme as CardTheme,
+} from "./src/lib/quoteCard";
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
 import { createServer as createViteServer } from "vite";
@@ -3159,6 +3180,29 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
   });
 }
 
+// ── Social cards: the same design as the Share button, rendered server-side ───
+// Public URL: /api/og/card/:slug?format=square&theme=green  (defaults shown)
+// Used for posting via Buffer (needs a public image URL) and for og:image.
+let ogLogo: any = null; let ogLogoTried = false;
+async function getOgLogo() {
+  if (ogLogoTried) return ogLogo;
+  ogLogoTried = true;
+  try { ogLogo = await loadImage(path.resolve(process.cwd(), "public/logo.svg")); }
+  catch (e) { console.warn("[og] logo not loaded — using text fallback", e); }
+  return ogLogo;
+}
+if (createCanvas) { setCanvasFactory((w, h) => createCanvas(w, h)); setRenderScale(1); }
+
+async function buildQuoteCardPng(quote: any, format: CardFormat, theme: CardTheme): Promise<Buffer> {
+  if (!createCanvas) return Buffer.alloc(0);
+  const cfg = CARD_FORMATS[format];
+  const canvas = createCanvas(cfg.w, cfg.h);
+  const q = { ...quote, tags: quote.tags || [] };
+  drawQuoteCard(canvas, q, format, theme, await getOgLogo());
+  return canvas.toBuffer("image/png");
+}
+
+// Legacy cream link-preview card (kept as a fallback; og:image now uses the dark card).
 function buildQuoteOg(quote: { text: string; author: string; year?: number; tags?: string[]; category?: string }): Buffer {
   if (!createCanvas) return Buffer.alloc(0);
   const canvas = createCanvas(OG_W, OG_H); const ctx = canvas.getContext("2d");
@@ -3265,7 +3309,25 @@ app.get("/api/og/quote/:slug", async (req, res) => {
   }
   const quote = await resolvePublishedQuote(req.params.slug);
   if (!quote) return res.status(404).json({ error: "Quote not found" });
-  try { sendOg(res, buildQuoteOg(quote), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
+  try { sendOg(res, await buildQuoteCardPng(quote, "og", "green"), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+// Square / story / portrait social cards, e.g.
+//   /api/og/card/<slug>                      → 1080×1080, green (dark)
+//   /api/og/card/<slug>?format=story&theme=dark
+app.get("/api/og/card/:slug", async (req, res) => {
+  const format = String(req.query.format || "square") as CardFormat;
+  const theme  = String(req.query.theme  || "green")  as CardTheme;
+  if (!(format in CARD_FORMATS)) return res.status(400).json({ error: `format must be one of: ${Object.keys(CARD_FORMATS).join(", ")}` });
+  if (!(theme in CARD_THEMES))   return res.status(400).json({ error: `theme must be one of: ${Object.keys(CARD_THEMES).join(", ")}` });
+  const cacheKey = `card:${req.params.slug}:${format}:${theme}`;
+  if (ogCache.has(cacheKey)) {
+    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
+    return res.send(ogCache.get(cacheKey)!);
+  }
+  const quote = await resolvePublishedQuote(req.params.slug);
+  if (!quote) return res.status(404).json({ error: "Quote not found" });
+  try { sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/og/tag/:tag", (req, res) => {
