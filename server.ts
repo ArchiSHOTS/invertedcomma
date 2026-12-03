@@ -409,10 +409,14 @@ if (IS_PROD && process.env.JWT_SECRET === "ic-dev-secret-change-in-production") 
 // The active provider + API keys live in the `ai_config` DB row (admin-set from
 // the dashboard) and override the env-var defaults. Both can be rotated at
 // runtime via rebuildAIClients() — no redeploy needed.
-type AIProvider = "gemini" | "openai";
+type AIProvider = "gemini" | "openai" | "groq";
+const AI_PROVIDERS: AIProvider[] = ["gemini", "groq", "openai"]; // fallback order
 // Newest cost-efficient models first; 2.5 kept as a last fallback.
 const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"];
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
+// Groq: free tier, OpenAI-compatible API. No web search, so no source links.
+const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
+const GROQ_BASE_URL = "https://api.groq.com/openai/v1";
 
 const aiConfig = {
   provider:    "gemini" as AIProvider,
@@ -420,20 +424,27 @@ const aiConfig = {
   openaiKey:   process.env.OPENAI_API_KEY || "",
   geminiModel: "",                       // "" → use the GEMINI_MODELS fallback chain
   openaiModel: DEFAULT_OPENAI_MODEL,
+  groqKey:     process.env.GROQ_API_KEY || "",
+  groqModel:   DEFAULT_GROQ_MODEL,
 };
 
 let geminiClient: GoogleGenAI | null = null;
 let openaiClient: OpenAI | null = null;
+let groqClient: OpenAI | null = null;
 
 function rebuildAIClients() {
   geminiClient = aiConfig.geminiKey ? new GoogleGenAI({ apiKey: aiConfig.geminiKey }) : null;
   openaiClient = aiConfig.openaiKey ? new OpenAI({ apiKey: aiConfig.openaiKey }) : null;
+  groqClient   = aiConfig.groqKey   ? new OpenAI({ apiKey: aiConfig.groqKey, baseURL: GROQ_BASE_URL }) : null;
+}
+function providerReady(p: AIProvider): boolean {
+  return p === "openai" ? !!openaiClient : p === "groq" ? !!groqClient : !!geminiClient;
 }
 rebuildAIClients();
 
 // Is the *currently selected* provider usable?
 function aiReady(): boolean {
-  return aiConfig.provider === "openai" ? !!openaiClient : !!geminiClient;
+  return providerReady(aiConfig.provider);
 }
 
 // Load persisted config from the DB (overrides env) at startup, and whenever
@@ -442,7 +453,9 @@ async function loadAIConfig() {
   try {
     const row = await getAIConfig();
     if (row) {
-      if (row.provider === "gemini" || row.provider === "openai") aiConfig.provider = row.provider;
+      if (row.provider === "gemini" || row.provider === "openai" || row.provider === "groq") aiConfig.provider = row.provider;
+      if (row.groq_key)     aiConfig.groqKey     = row.groq_key;
+      if (row.groq_model)   aiConfig.groqModel   = row.groq_model;
       if (row.gemini_key)   aiConfig.geminiKey   = row.gemini_key;
       if (row.openai_key)   aiConfig.openaiKey   = row.openai_key;
       if (row.gemini_model) aiConfig.geminiModel = row.gemini_model;
@@ -452,7 +465,7 @@ async function loadAIConfig() {
   } catch (e: any) {
     console.warn("[ai] config load failed (using env defaults):", e?.message);
   }
-  console.log(`[ai] provider=${aiConfig.provider} · gemini=${geminiClient ? "✓" : "✗"} · openai=${openaiClient ? "✓" : "✗"}`);
+  console.log(`[ai] provider=${aiConfig.provider} · gemini=${geminiClient ? "✓" : "✗"} · openai=${openaiClient ? "✓" : "✗"} · groq=${groqClient ? "✓" : "✗"}`);
 }
 
 // Unified generate. Returns a normalised object with `.text` and `.candidates`
@@ -464,22 +477,29 @@ async function generateWithFallback(
   config: Record<string, any> = {},
 ): Promise<any> {
   const primary = aiConfig.provider;
-  const run = (p: AIProvider) => p === "openai" ? generateOpenAI(contents, config) : generateGemini(contents, config);
   try {
-    return await run(primary);
+    return await runProvider(primary, contents, config);
   } catch (err: any) {
-    // If the selected provider is out of quota/credit or its key is rejected,
-    // fall back to the other provider when it has a key, instead of failing
-    // every Deep Dive / counterpoint on the site.
-    const other: AIProvider = primary === "openai" ? "gemini" : "openai";
-    const otherReady = other === "openai" ? !!openaiClient : !!geminiClient;
-    if (otherReady && (isQuotaError(err) || isAuthError(err))) {
+    // If the selected provider is out of quota, its key is rejected, or Google
+    // blocks the server's region, try the other configured providers in turn
+    // instead of failing every Deep Dive / counterpoint on the site.
+    if (!(isQuotaError(err) || isAuthError(err) || isLocationError(err))) throw err;
+    for (const other of AI_PROVIDERS) {
+      if (other === primary || !providerReady(other)) continue;
       console.warn(`[ai] ${primary} failed (${aiError(err).message}) — falling back to ${other}`);
-      try { return await run(other); }
+      try { return await runProvider(other, contents, config); }
       catch (err2: any) { console.warn(`[ai] fallback ${other} also failed:`, err2?.message); }
     }
     throw err;
   }
+}
+
+function runProvider(p: AIProvider, contents: string | any[], config: Record<string, any>) {
+  return p === "gemini" ? generateGemini(contents, config) : generateOpenAI(contents, config, p);
+}
+
+function isLocationError(err: any): boolean {
+  return /User location is not supported/i.test(err?.message || "");
 }
 
 function isAuthError(err: any): boolean {
@@ -535,8 +555,9 @@ async function generateGemini(contents: string | any[], config: Record<string, a
   throw lastErr;
 }
 
-async function generateOpenAI(contents: string | any[], config: Record<string, any>): Promise<any> {
-  if (!openaiClient) throw new Error("No OpenAI client");
+async function generateOpenAI(contents: string | any[], config: Record<string, any>, which: "openai" | "groq" = "openai"): Promise<any> {
+  const client = which === "groq" ? groqClient : openaiClient;
+  if (!client) throw new Error(`No ${which} client`);
   let prompt = Array.isArray(contents)
     ? contents.map((c: any) => (typeof c === "string" ? c : c?.text || "")).join("\n")
     : String(contents);
@@ -544,8 +565,8 @@ async function generateOpenAI(contents: string | any[], config: Record<string, a
   // OpenAI's JSON mode requires the word "json" somewhere in the messages.
   if (wantJson && !/json/i.test(prompt)) prompt += "\n\nRespond with a single JSON object.";
   try {
-    const resp = await openaiClient.chat.completions.create({
-      model: aiConfig.openaiModel || DEFAULT_OPENAI_MODEL,
+    const resp = await client.chat.completions.create({
+      model: which === "groq" ? (aiConfig.groqModel || DEFAULT_GROQ_MODEL) : (aiConfig.openaiModel || DEFAULT_OPENAI_MODEL),
       messages: [{ role: "user", content: prompt }],
       temperature: typeof config.temperature === "number" ? config.temperature : 0.7,
       ...(wantJson ? { response_format: { type: "json_object" } } : {}),
@@ -2659,6 +2680,9 @@ app.get("/api/admin/ai-config", adminMiddleware, (_req, res) => {
     openaiModel: aiConfig.openaiModel || DEFAULT_OPENAI_MODEL,
     gemini:      maskKey(aiConfig.geminiKey),
     openai:      maskKey(aiConfig.openaiKey),
+    groq:        maskKey(aiConfig.groqKey),
+    groqModel:   aiConfig.groqModel || DEFAULT_GROQ_MODEL,
+    defaultGroqModel: DEFAULT_GROQ_MODEL,
     ready:       aiReady(),
     geminiModels:       GEMINI_MODELS,
     defaultOpenaiModel: DEFAULT_OPENAI_MODEL,
@@ -2666,7 +2690,9 @@ app.get("/api/admin/ai-config", adminMiddleware, (_req, res) => {
 });
 
 const AIConfigSchema = z.object({
-  provider:    z.enum(["gemini", "openai"]).optional(),
+  provider:    z.enum(["gemini", "openai", "groq"]).optional(),
+  groqKey:     z.string().trim().max(200).optional(),
+  groqModel:   z.string().trim().max(80).optional(),
   geminiKey:   z.string().trim().max(200).optional(),
   openaiKey:   z.string().trim().max(200).optional(),
   geminiModel: z.string().trim().max(80).optional(),
@@ -2681,6 +2707,8 @@ app.put("/api/admin/ai-config", adminMiddleware, validate(AIConfigSchema), async
   if (body.provider)               fields.provider    = body.provider;
   if (body.geminiKey)              fields.geminiKey   = body.geminiKey;
   if (body.openaiKey)              fields.openaiKey   = body.openaiKey;
+  if (body.groqKey)                fields.groqKey     = body.groqKey;
+  if (body.groqModel !== undefined) fields.groqModel  = body.groqModel;
   if (body.geminiModel !== undefined) fields.geminiModel = body.geminiModel;
   if (body.openaiModel !== undefined) fields.openaiModel = body.openaiModel;
 
@@ -2696,6 +2724,8 @@ app.put("/api/admin/ai-config", adminMiddleware, validate(AIConfigSchema), async
   if (fields.openaiKey)   aiConfig.openaiKey   = fields.openaiKey;
   if (fields.geminiModel !== undefined) aiConfig.geminiModel = fields.geminiModel;
   if (fields.openaiModel !== undefined) aiConfig.openaiModel = fields.openaiModel;
+  if (fields.groqKey)     aiConfig.groqKey     = fields.groqKey;
+  if (fields.groqModel !== undefined) aiConfig.groqModel = fields.groqModel || DEFAULT_GROQ_MODEL;
   rebuildAIClients();
 
   res.json({ ok: true, provider: aiConfig.provider, ready: aiReady() });
@@ -2707,14 +2737,12 @@ app.post("/api/admin/ai-config/test", adminMiddleware, async (_req, res) => {
   try {
     // Test the SELECTED provider only (no cross-provider fallback), so the admin
     // sees whether this provider/key actually works.
-    const r = aiConfig.provider === "openai"
-      ? await generateOpenAI("Reply with exactly: OK", { temperature: 0 })
-      : await generateGemini("Reply with exactly: OK", { temperature: 0 });
+    const r = await runProvider(aiConfig.provider, "Reply with exactly: OK", { temperature: 0 });
     res.json({ ok: true, provider: aiConfig.provider, response: (r.text || "").trim().slice(0, 80) });
   } catch (err: any) {
     // Admin-only: include the provider's own error (key redacted) so problems
     // like a bad key, missing billing link or retired model are diagnosable.
-    const raw = String(err?.message || err || "").replace(/AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{20,}/g, "[key]");
+    const raw = String(err?.message || err || "").replace(/AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{20,}|gsk_[0-9A-Za-z]{20,}/g, "[key]");
     res.json({ ok: false, provider: aiConfig.provider, model: aiConfig.geminiModel || "auto", reason: aiError(err).message, detail: raw.slice(0, 500) });
   }
 });

@@ -2323,25 +2323,32 @@ function SubscribersTab() {
 
 // ── AI tab ────────────────────────────────────────────────────────────────────
 type AIConfig = {
-  provider: "gemini" | "openai";
+  provider: AIProv;
   geminiModel: string;
   openaiModel: string;
+  groqModel: string;
   gemini: { set: boolean; last4: string };
   openai: { set: boolean; last4: string };
+  groq: { set: boolean; last4: string };
+  defaultGroqModel: string;
   ready: boolean;
   geminiModels: string[];
   defaultOpenaiModel: string;
 };
 
-const PROVIDER_META: Record<"gemini" | "openai", { name: string; org: string; note: string }> = {
-  gemini: { name: "Google Gemini", org: "Google",  note: "Free tier: 20 req/day per model. Supports web-grounded sources." },
+type AIProv = "gemini" | "groq" | "openai";
+const PROVIDER_META: Record<AIProv, { name: string; org: string; note: string }> = {
+  gemini: { name: "Google Gemini", org: "Google",  note: "Supports web-grounded sources (best for Deep Dives). Free tier is small; billing lifts it." },
+  groq:   { name: "Groq",          org: "Groq",    note: "Free: ~1,000 requests/day. No web search, so no source links. Used as automatic fallback." },
   openai: { name: "GPT-4o mini",   org: "OpenAI",  note: "Paid (no free tier). No built-in web grounding, so counterpoints/insights won't include source links." },
 };
 
 function AITab() {
   const [cfg, setCfg] = useState<AIConfig | null>(null);
   const [loading, setLoading] = useState(true);
-  const [provider, setProvider] = useState<"gemini" | "openai">("gemini");
+  const [provider, setProvider] = useState<AIProv>("gemini");
+  const [groqKey, setGroqKey] = useState("");
+  const [groqModel, setGroqModel] = useState("");
   const [geminiKey, setGeminiKey] = useState("");
   const [openaiKey, setOpenaiKey] = useState("");
   const [geminiModel, setGeminiModel] = useState("");
@@ -2361,6 +2368,7 @@ function AITab() {
         setProvider(d.provider);
         setGeminiModel(d.geminiModel || "");
         setOpenaiModel(d.openaiModel || d.defaultOpenaiModel);
+        setGroqModel(d.groqModel || d.defaultGroqModel);
       })
       .catch(() => {})
       .finally(() => setLoading(false));
@@ -2371,14 +2379,15 @@ function AITab() {
     setSaving(true);
     setTestResult(null);
     try {
-      const body: Record<string, string> = { provider, geminiModel, openaiModel };
+      const body: Record<string, string> = { provider, geminiModel, openaiModel, groqModel };
+      if (groqKey.trim()) body.groqKey = groqKey.trim();
       if (geminiKey.trim()) body.geminiKey = geminiKey.trim();
       if (openaiKey.trim()) body.openaiKey = openaiKey.trim();
       const res = await fetch("/api/admin/ai-config", {
         method: "PUT", headers: authHeaders(), body: JSON.stringify(body),
       });
       if (res.ok) {
-        setGeminiKey(""); setOpenaiKey("");
+        setGeminiKey(""); setOpenaiKey(""); setGroqKey("");
         setSavedAt(true); setTimeout(() => setSavedAt(false), 2500);
         load();
       }
@@ -2401,11 +2410,12 @@ function AITab() {
     return <div className="py-16 text-center text-sm text-stone-400">Loading AI configuration…</div>;
   }
 
-  const activeKeySet = provider === "openai" ? cfg.openai.set : cfg.gemini.set;
+  const activeKeySet = cfg[provider].set;
   const dirty = provider !== cfg.provider
     || geminiModel !== (cfg.geminiModel || "")
     || openaiModel !== (cfg.openaiModel || cfg.defaultOpenaiModel)
-    || !!geminiKey.trim() || !!openaiKey.trim();
+    || groqModel !== (cfg.groqModel || cfg.defaultGroqModel)
+    || !!geminiKey.trim() || !!openaiKey.trim() || !!groqKey.trim();
 
   return (
     <div className="space-y-8 max-w-3xl">
@@ -2415,10 +2425,10 @@ function AITab() {
       </div>
 
       {/* Provider picker */}
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        {(["gemini", "openai"] as const).map(p => {
+      <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        {(["gemini", "groq", "openai"] as const).map(p => {
           const meta = PROVIDER_META[p];
-          const keySet = p === "openai" ? cfg.openai.set : cfg.gemini.set;
+          const keySet = cfg[p].set;
           const active = provider === p;
           return (
             <button
@@ -2470,6 +2480,28 @@ function AITab() {
                   <option value={cfg.geminiModel}>{cfg.geminiModel}</option>
                 )}
               </select>
+            </div>
+          </>
+        ) : provider === "groq" ? (
+          <>
+            <div>
+              <label className="block text-xs font-medium text-stone-600 mb-1">API key</label>
+              <input
+                type="password" autoComplete="off"
+                value={groqKey} onChange={e => setGroqKey(e.target.value)}
+                placeholder={cfg.groq.set ? `•••••••• ${cfg.groq.last4} (leave blank to keep)` : "Paste your Groq API key (gsk_…)"}
+                className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-stone-300"
+              />
+              <p className="text-[10px] text-stone-400 mt-1">Free key at console.groq.com/keys</p>
+            </div>
+            <div>
+              <label className="block text-xs font-medium text-stone-600 mb-1">Model</label>
+              <input
+                value={groqModel} onChange={e => setGroqModel(e.target.value)}
+                placeholder={cfg.defaultGroqModel}
+                className="w-full bg-stone-50 border border-stone-200 rounded-xl px-3 py-2 text-sm font-mono focus:outline-none focus:ring-2 focus:ring-stone-300"
+              />
+              <p className="text-[10px] text-stone-400 mt-1">e.g. openai/gpt-oss-120b, openai/gpt-oss-20b</p>
             </div>
           </>
         ) : (
