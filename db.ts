@@ -202,6 +202,9 @@ export async function runMigrations() {
        CONSTRAINT ai_config_singleton CHECK (id = 1)
      )`
   );
+  // Groq (free OpenAI-compatible API) — added later, so migrate in place.
+  await pool.query("ALTER TABLE ai_config ADD COLUMN IF NOT EXISTS groq_key TEXT");
+  await pool.query("ALTER TABLE ai_config ADD COLUMN IF NOT EXISTS groq_model TEXT");
   // pg_trgm powers fuzzy dedup matching (findSimilarQuote). Not all Neon
   // branches/plans have it available — degrade to exact-match dedup rather
   // than failing boot.
@@ -1060,6 +1063,8 @@ export interface AIConfigRow {
   openai_key: string | null;
   gemini_model: string | null;
   openai_model: string | null;
+  groq_key?: string | null;
+  groq_model?: string | null;
   updated_at: string;
 }
 
@@ -1074,18 +1079,22 @@ export async function upsertAIConfig(fields: {
   provider?: string;
   geminiKey?: string;
   openaiKey?: string;
+  groqKey?: string;
   geminiModel?: string;
   openaiModel?: string;
+  groqModel?: string;
 }): Promise<AIConfigRow> {
   const { rows } = await pool.query<AIConfigRow>(
-    `INSERT INTO ai_config (id, provider, gemini_key, openai_key, gemini_model, openai_model, updated_at)
-     VALUES (1, COALESCE($1,'gemini'), $2, $3, $4, $5, now())
+    `INSERT INTO ai_config (id, provider, gemini_key, openai_key, gemini_model, openai_model, groq_key, groq_model, updated_at)
+     VALUES (1, COALESCE($1,'gemini'), $2, $3, $4, $5, $6, $7, now())
      ON CONFLICT (id) DO UPDATE SET
        provider     = COALESCE($1, ai_config.provider),
        gemini_key   = COALESCE($2, ai_config.gemini_key),
        openai_key   = COALESCE($3, ai_config.openai_key),
        gemini_model = COALESCE($4, ai_config.gemini_model),
        openai_model = COALESCE($5, ai_config.openai_model),
+       groq_key     = COALESCE($6, ai_config.groq_key),
+       groq_model   = COALESCE($7, ai_config.groq_model),
        updated_at   = now()
      RETURNING *`,
     [
@@ -1094,6 +1103,8 @@ export async function upsertAIConfig(fields: {
       fields.openaiKey ?? null,
       fields.geminiModel ?? null,
       fields.openaiModel ?? null,
+      fields.groqKey ?? null,
+      fields.groqModel ?? null,
     ],
   );
   return rows[0];
