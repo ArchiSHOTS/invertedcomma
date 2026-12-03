@@ -1026,6 +1026,22 @@ export async function getInsight(quoteId: string) {
   }
 }
 
+// Which quotes already have saved AI output — two cheap queries instead of one
+// lookup per quote (used by the background AI batch).
+export async function getAICoverage(): Promise<{ insightIds: Set<string>; cpIds: Set<string> }> {
+  const [cache, rq] = await Promise.all([
+    pool.query<{ quote_id: string }>("SELECT quote_id FROM insights_cache"),
+    pool.query<{ id: string }>("SELECT id FROM runtime_quotes WHERE enrichment IS NOT NULL"),
+  ]);
+  const insightIds = new Set<string>(rq.rows.map((r) => r.id));
+  const cpIds = new Set<string>();
+  for (const { quote_id } of cache.rows) {
+    if (quote_id.startsWith("cp:")) cpIds.add(quote_id.slice(3));
+    else if (!quote_id.includes(":")) insightIds.add(quote_id);
+  }
+  return { insightIds, cpIds };
+}
+
 export async function setInsight(quoteId: string, data: object) {
   await pool.query(
     `INSERT INTO insights_cache (quote_id, data) VALUES ($1,$2)

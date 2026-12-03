@@ -84,7 +84,7 @@ import {
   getComments, createComment, likeComment, deleteComment, getAllComments,
   addSubscriber, getAllSubscribers, setSubscriberStatus,
   getUserCount, getSubscriberCount, getUserCountByRole,
-  getInsight, setInsight,
+  getInsight, setInsight, getAICoverage,
   getAnatomy, upsertAnatomy, getAnatomyQuoteIds,
   toggleQuoteLike,
   upsertSocialContent, getSocialContent, listSocialContent, deleteSocialContent,
@@ -2345,6 +2345,34 @@ app.post("/api/discussions/:quoteId", validate(CommentSchema), async (req: any, 
   res.json({ quoteId, comments });
 });
 
+// Generate + save a counterpoint (shared by the public endpoint and the
+// background batch). Throws on AI failure — nothing is saved in that case.
+async function generateAndSaveCounterpoint(quoteId: string, quoteText: string, author: string) {
+  const prompt = `You are a critical thinker and philosopher. A user is reading this quote:
+"${quoteText}" — ${author}
+
+Search the web for scholarly critiques, philosophical objections, or documented counterarguments to this quote or its underlying ideas. Write a concise, intellectually sharp counterpoint (2–3 sentences). Tone: sophisticated, respectful, engaging.`;
+
+  let response: any;
+  let sources: { title: string; url: string }[] = [];
+  try {
+    response = await generateWithFallback(prompt, { tools: [{ googleSearch: {} }], temperature: 0.7 });
+    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    sources = chunks.map((c: any) => ({ title: c.web?.title || "", url: c.web?.uri || "" }))
+      .filter((s: any) => s.title && s.url).slice(0, 4);
+  } catch (gErr: any) {
+    // Grounded search can fail for non-quota reasons — retry once without tools.
+    // But on a quota/rate-limit error, retrying just wastes more quota: bail.
+    if (isQuotaError(gErr)) throw gErr;
+    response = await generateWithFallback(prompt, { temperature: 0.7 });
+  }
+  const aiCounterpoint = response.text?.trim();
+  if (!aiCounterpoint) throw new Error("Empty counterpoint from AI");
+  const data = { aiCounterpoint, sources };
+  await setInsight(`cp:${quoteId}`, data);
+  return data;
+}
+
 app.post("/api/discussions/:quoteId/ai-counterpoint", async (req, res) => {
   const { quoteId }          = req.params;
   const { quoteText, author } = req.body;
@@ -2355,38 +2383,14 @@ app.post("/api/discussions/:quoteId/ai-counterpoint", async (req, res) => {
   if (cached) return res.json(cached);
 
   if (!aiReady()) {
-    const fallback = `Under a critical lens, this quote by ${author} proposes a singular path that glosses over contextual diversity.`;
-    const data = { aiCounterpoint: fallback, sources: [] };
-    await setInsight(`cp:${quoteId}`, data);
-    return res.json(data);
+    // Don't persist a placeholder — it would block real generation later.
+    return res.status(503).json({ error: "AI isn't configured right now. Please try again later." });
   }
 
   try {
-    const prompt = `You are a critical thinker and philosopher. A user is reading this quote:
-"${quoteText}" — ${author}
-
-Search the web for scholarly critiques, philosophical objections, or documented counterarguments to this quote or its underlying ideas. Write a concise, intellectually sharp counterpoint (2–3 sentences). Tone: sophisticated, respectful, engaging.`;
-
-    let response: any;
-    let sources: { title: string; url: string }[] = [];
-    try {
-      response = await generateWithFallback(prompt, { tools: [{ googleSearch: {} }], temperature: 0.7 });
-      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-      sources = chunks.map((c: any) => ({ title: c.web?.title || "", url: c.web?.uri || "" }))
-        .filter((s: any) => s.title && s.url).slice(0, 4);
-    } catch (gErr: any) {
-      // Grounded search can fail for non-quota reasons — retry once without tools.
-      // But on a quota/rate-limit error, retrying just wastes more quota: bail.
-      if (isQuotaError(gErr)) throw gErr;
-      response = await generateWithFallback(prompt, { temperature: 0.7 });
-    }
-
-    const aiCounterpoint = response.text?.trim() || "No counterpoint could be generated. Try again.";
-    const data = { aiCounterpoint, sources };
-    await setInsight(`cp:${quoteId}`, data);
-    res.json(data);
+    res.json(await generateAndSaveCounterpoint(quoteId, quoteText, author));
   } catch (err: any) {
-    console.error("[Gemini] Counterpoint error:", err.message);
+    console.error("[ai] Counterpoint error:", err.message);
     const { status, message } = aiError(err);
     res.status(status).json({ error: message });
   }
@@ -2711,6 +2715,101 @@ app.post("/api/admin/ai-config/test", adminMiddleware, async (_req, res) => {
   }
 });
 
+// Generate + save a Deep Dive (shared by the endpoint and the background batch).
+async function generateAndSaveInsights(quote: any, isRuntime: boolean) {
+  const enrichment = await enrichQuoteWithAI(quote);
+  if (!enrichment) return null;
+  if (isRuntime) await updateRuntimeQuote(quote.id, { enrichment });
+  else await setInsight(quote.id, enrichment);
+  return enrichment;
+}
+
+// ── Background AI batch ───────────────────────────────────────────────────────
+// Pre-generates Deep Dives + counterpoints a few quotes at a time (most-viewed
+// first), so visitors read saved copies instead of spending AI quota on clicks.
+// Budget is counted in AI-generated QUOTES per day (each = up to 2 AI calls) and
+// stored in the DB so restarts/cold starts don't reset it. Stops for the day on
+// the first quota error. Set AI_BATCH_PER_DAY=0 to turn it off.
+const AI_BATCH_PER_DAY   = Math.max(0, Number(process.env.AI_BATCH_PER_DAY ?? 8));
+const AI_BATCH_TICK_MS   = 20 * 60 * 1000;   // one quote every 20 min while the server is awake
+const batchState = { running: false, lastRun: "", lastResult: "", stoppedForDay: "" };
+
+const todayKey = () => new Date().toISOString().slice(0, 10);
+async function batchUsedToday(): Promise<number> {
+  return (await getInsight(`batch:${todayKey()}`))?.count ?? 0;
+}
+
+async function quotesNeedingAI(limit: number) {
+  const seeds = getEnrichedQuotes();
+  const all: any[] = await getPublishedSnapshot();
+  const byId = new Map<string, any>();
+  for (const q of all) byId.set(q.id, q);
+  for (const q of seeds) if (!byId.has(q.id)) byId.set(q.id, q);
+  // Most-viewed first, then everything else.
+  const top = (await getTopViewedQuotes(500).catch(() => [])).map((r) => r.quote_id);
+  const order = [...top, ...byId.keys()].filter((id, i, a) => a.indexOf(id) === i && byId.has(id));
+
+  const seedIds = new Set(seeds.map((sq: any) => sq.id));
+  const { insightIds, cpIds } = await getAICoverage();
+  const out: { quote: any; isRuntime: boolean; needInsights: boolean; needCp: boolean }[] = [];
+  for (const id of order) {
+    if (out.length >= limit) break;
+    const quote = byId.get(id);
+    const isRuntime = !seedIds.has(id);
+    const hasInsights = insightIds.has(id);
+    const hasCp = cpIds.has(id);
+    if (!hasInsights || !hasCp) out.push({ quote, isRuntime, needInsights: !hasInsights, needCp: !hasCp });
+  }
+  return out;
+}
+
+async function runAIBatch(maxQuotes: number, { ignoreDailyBudget = false } = {}) {
+  if (batchState.running) return { ok: false, reason: "A batch is already running." };
+  if (!aiReady()) return { ok: false, reason: "No AI provider configured." };
+  const day = todayKey();
+  if (!ignoreDailyBudget && batchState.stoppedForDay === day) return { ok: false, reason: "AI quota hit earlier today — resuming tomorrow." };
+  batchState.running = true;
+  let done = 0; const errors: string[] = [];
+  try {
+    const used = await batchUsedToday();
+    const allowance = ignoreDailyBudget ? maxQuotes : Math.min(maxQuotes, AI_BATCH_PER_DAY - used);
+    if (allowance <= 0) return { ok: true, done: 0, reason: "Daily batch budget used." };
+    const todo = await quotesNeedingAI(allowance);
+    for (const t of todo) {
+      try {
+        if (t.needInsights) await generateAndSaveInsights(t.quote, t.isRuntime);
+        if (t.needCp) await generateAndSaveCounterpoint(t.quote.id, t.quote.text, t.quote.author);
+        done++;
+        await setInsight(`batch:${day}`, { count: (await batchUsedToday()) + 1 });
+      } catch (e: any) {
+        errors.push(`${t.quote.slug || t.quote.id}: ${aiError(e).message}`);
+        if (isQuotaError(e)) { batchState.stoppedForDay = day; break; }
+      }
+    }
+    return { ok: errors.length === 0, done, remainingToday: Math.max(0, AI_BATCH_PER_DAY - (await batchUsedToday())), errors };
+  } finally {
+    batchState.running = false;
+    batchState.lastRun = new Date().toISOString();
+  }
+}
+
+if (AI_BATCH_PER_DAY > 0) {
+  setInterval(() => {
+    runAIBatch(1)
+      .then((r: any) => { batchState.lastResult = JSON.stringify(r); if (r.done) console.log(`[ai-batch] generated ${r.done}`); })
+      .catch((e) => console.warn("[ai-batch] error:", e?.message));
+  }, AI_BATCH_TICK_MS).unref?.();
+}
+
+// Status + manual run from the admin (or a scheduled ping).
+app.get("/api/admin/ai-batch", adminMiddleware, async (_req, res) => {
+  res.json({ perDay: AI_BATCH_PER_DAY, usedToday: await batchUsedToday(), ...batchState });
+});
+app.post("/api/admin/ai-batch/run", adminMiddleware, async (req, res) => {
+  const count = Math.min(50, Math.max(1, Number(req.query.count) || 5));
+  res.json(await runAIBatch(count, { ignoreDailyBudget: req.query.force === "1" }));
+});
+
 // ── Quote Insights ────────────────────────────────────────────────────────────
 app.get("/api/quotes/:quoteId/insights", async (req, res) => {
   const { quoteId } = req.params;
@@ -2744,14 +2843,9 @@ app.get("/api/quotes/:quoteId/insights", async (req, res) => {
   }
 
   try {
-    const enrichment = await enrichQuoteWithAI(quote);
+    const enrichment = await generateAndSaveInsights(quote, !!runtimeQ);
     if (!enrichment) {
       return res.json({ authorBio: null, quoteMeaning: null, historicalContext: null, relatedWorks: [], webReferences: [] });
-    }
-    if (runtimeQ) {
-      await updateRuntimeQuote(quote.id, { enrichment });
-    } else {
-      await setInsight(quoteId, enrichment);
     }
     res.json(enrichment);
   } catch (err: any) {
