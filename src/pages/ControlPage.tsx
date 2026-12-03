@@ -2391,7 +2391,7 @@ function AITab() {
     try {
       const res = await fetch("/api/admin/ai-config/test", { method: "POST", headers: authHeaders() });
       const d = await res.json();
-      setTestResult({ ok: !!d.ok, text: d.ok ? `${d.provider}: ${d.response || "OK"}` : (d.reason || "Test failed") });
+      setTestResult({ ok: !!d.ok, text: d.ok ? `${d.provider}: ${d.response || "OK"}` : [d.reason || "Test failed", d.detail].filter(Boolean).join(" — ") });
     } catch {
       setTestResult({ ok: false, text: "Network error" });
     } finally { setTesting(false); }
@@ -2466,6 +2466,9 @@ function AITab() {
               >
                 <option value="">Auto (try {cfg.geminiModels.join(" → ")})</option>
                 {cfg.geminiModels.map(m => <option key={m} value={m}>{m}</option>)}
+                {cfg.geminiModel && !cfg.geminiModels.includes(cfg.geminiModel) && (
+                  <option value={cfg.geminiModel}>{cfg.geminiModel}</option>
+                )}
               </select>
             </div>
           </>

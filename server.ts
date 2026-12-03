@@ -410,7 +410,8 @@ if (IS_PROD && process.env.JWT_SECRET === "ic-dev-secret-change-in-production") 
 // the dashboard) and override the env-var defaults. Both can be rotated at
 // runtime via rebuildAIClients() — no redeploy needed.
 type AIProvider = "gemini" | "openai";
-const GEMINI_MODELS = ["gemini-2.5-flash-lite", "gemini-2.5-flash"];
+// Newest cost-efficient models first; 2.5 kept as a last fallback.
+const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"];
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 
 const aiConfig = {
@@ -2711,7 +2712,10 @@ app.post("/api/admin/ai-config/test", adminMiddleware, async (_req, res) => {
       : await generateGemini("Reply with exactly: OK", { temperature: 0 });
     res.json({ ok: true, provider: aiConfig.provider, response: (r.text || "").trim().slice(0, 80) });
   } catch (err: any) {
-    res.json({ ok: false, provider: aiConfig.provider, reason: aiError(err).message });
+    // Admin-only: include the provider's own error (key redacted) so problems
+    // like a bad key, missing billing link or retired model are diagnosable.
+    const raw = String(err?.message || err || "").replace(/AIza[0-9A-Za-z_\-]{20,}|sk-[0-9A-Za-z_\-]{20,}/g, "[key]");
+    res.json({ ok: false, provider: aiConfig.provider, model: aiConfig.geminiModel || "auto", reason: aiError(err).message, detail: raw.slice(0, 500) });
   }
 });
 
