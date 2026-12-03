@@ -18,8 +18,29 @@ try {
   loadImage     = canvasMod.loadImage;
   GlobalFonts   = canvasMod.GlobalFonts;
   console.log("[og] @napi-rs/canvas loaded");
+  // Server has no Georgia / Helvetica / Arial (Linux). Register metric-compatible
+  // open fonts under those names so server-rendered cards match the browser ones:
+  // Gelasio ≈ Georgia, Arimo ≈ Arial / Helvetica Neue.
+  const fontDir = path.resolve(process.cwd(), "server-assets/fonts");
+  const reg = (file: string, family: string) => {
+    try { GlobalFonts.registerFromPath(path.join(fontDir, file), family); }
+    catch (e) { console.warn(`[og] font ${file} not registered`, e); }
+  };
+  for (const fam of ["Georgia", "Times New Roman", "serif"]) {
+    for (const f of ["gelasio-latin-400-normal", "gelasio-latin-400-italic", "gelasio-latin-700-normal", "gelasio-latin-700-italic"]) reg(`${f}.woff2`, fam);
+  }
+  for (const fam of ["Helvetica Neue", "Arial", "sans-serif"]) {
+    for (const f of ["arimo-latin-400-normal", "arimo-latin-700-normal"]) reg(`${f}.woff2`, fam);
+  }
+  // logo.svg sets its wordmark in Avenir; Nunito Sans is the closest open match.
+  for (const fam of ["Avenir", "Avenir-Roman"]) reg("nunito-sans-latin-400-normal.woff2", fam);
 } catch { console.warn("[og] @napi-rs/canvas not available — OG images will 404"); }
 
+import {
+  drawQuoteCard, drawTextCard, setCanvasFactory, setRenderScale, type TextCardContent,
+  FORMATS as CARD_FORMATS, THEMES as CARD_THEMES,
+  type Format as CardFormat, type Theme as CardTheme,
+} from "./src/lib/quoteCard";
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
 import { createServer as createViteServer } from "vite";
@@ -63,7 +84,7 @@ import {
   getComments, createComment, likeComment, deleteComment, getAllComments,
   addSubscriber, getAllSubscribers, setSubscriberStatus,
   getUserCount, getSubscriberCount, getUserCountByRole,
-  getInsight, setInsight,
+  getInsight, setInsight, getAICoverage,
   getAnatomy, upsertAnatomy, getAnatomyQuoteIds,
   toggleQuoteLike,
   upsertSocialContent, getSocialContent, listSocialContent, deleteSocialContent,
@@ -441,9 +462,30 @@ async function generateWithFallback(
   contents: string | any[],
   config: Record<string, any> = {},
 ): Promise<any> {
-  return aiConfig.provider === "openai"
-    ? generateOpenAI(contents, config)
-    : generateGemini(contents, config);
+  const primary = aiConfig.provider;
+  const run = (p: AIProvider) => p === "openai" ? generateOpenAI(contents, config) : generateGemini(contents, config);
+  try {
+    return await run(primary);
+  } catch (err: any) {
+    // If the selected provider is out of quota/credit or its key is rejected,
+    // fall back to the other provider when it has a key, instead of failing
+    // every Deep Dive / counterpoint on the site.
+    const other: AIProvider = primary === "openai" ? "gemini" : "openai";
+    const otherReady = other === "openai" ? !!openaiClient : !!geminiClient;
+    if (otherReady && (isQuotaError(err) || isAuthError(err))) {
+      console.warn(`[ai] ${primary} failed (${aiError(err).message}) — falling back to ${other}`);
+      try { return await run(other); }
+      catch (err2: any) { console.warn(`[ai] fallback ${other} also failed:`, err2?.message); }
+    }
+    throw err;
+  }
+}
+
+function isAuthError(err: any): boolean {
+  const raw = err?.message || "";
+  let code: number | undefined;
+  try { code = JSON.parse(raw).error?.code; } catch {}
+  return err?.status === 401 || code === 401 || /invalid_api_key|API key not valid|API_KEY_INVALID/i.test(raw);
 }
 
 async function generateGemini(contents: string | any[], config: Record<string, any>): Promise<any> {
@@ -512,6 +554,12 @@ async function generateOpenAI(contents: string | any[], config: Record<string, a
     // Normalise OpenAI's status onto the shape isQuotaError()/aiError() parse,
     // so quota/rate-limit handling is identical across providers.
     const code = err?.status || err?.code;
+    // 429 "insufficient_quota" = the OpenAI account has no credit left (billing),
+    // which is NOT a temporary rate limit — keep that distinction for the admin.
+    const errType = err?.code || err?.error?.code || err?.type || err?.error?.type;
+    if (code === 429 && /insufficient_quota/i.test(String(errType) + " " + (err?.message || ""))) {
+      throw new Error(JSON.stringify({ error: { code: 429, status: "INSUFFICIENT_QUOTA", provider: "openai" } }));
+    }
     if (code === 429 || code === 503) {
       throw new Error(JSON.stringify({ error: { code: Number(code) || 429 } }));
     }
@@ -534,6 +582,9 @@ function aiError(err: any): { status: number; message: string } {
   const raw = err?.message || "";
   let code: number | undefined;
   try { code = JSON.parse(raw).error?.code; } catch {}
+  if (/INSUFFICIENT_QUOTA/.test(raw)) {
+    return { status: 429, message: "The OpenAI account is out of credit. Add billing at platform.openai.com, or switch the AI provider to Gemini." };
+  }
   if (isQuotaError(err)) {
     return { status: 429, message: "Our AI has reached today's usage limit. Please try again later." };
   }
@@ -2294,6 +2345,34 @@ app.post("/api/discussions/:quoteId", validate(CommentSchema), async (req: any, 
   res.json({ quoteId, comments });
 });
 
+// Generate + save a counterpoint (shared by the public endpoint and the
+// background batch). Throws on AI failure — nothing is saved in that case.
+async function generateAndSaveCounterpoint(quoteId: string, quoteText: string, author: string) {
+  const prompt = `You are a critical thinker and philosopher. A user is reading this quote:
+"${quoteText}" — ${author}
+
+Search the web for scholarly critiques, philosophical objections, or documented counterarguments to this quote or its underlying ideas. Write a concise, intellectually sharp counterpoint (2–3 sentences). Tone: sophisticated, respectful, engaging.`;
+
+  let response: any;
+  let sources: { title: string; url: string }[] = [];
+  try {
+    response = await generateWithFallback(prompt, { tools: [{ googleSearch: {} }], temperature: 0.7 });
+    const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
+    sources = chunks.map((c: any) => ({ title: c.web?.title || "", url: c.web?.uri || "" }))
+      .filter((s: any) => s.title && s.url).slice(0, 4);
+  } catch (gErr: any) {
+    // Grounded search can fail for non-quota reasons — retry once without tools.
+    // But on a quota/rate-limit error, retrying just wastes more quota: bail.
+    if (isQuotaError(gErr)) throw gErr;
+    response = await generateWithFallback(prompt, { temperature: 0.7 });
+  }
+  const aiCounterpoint = response.text?.trim();
+  if (!aiCounterpoint) throw new Error("Empty counterpoint from AI");
+  const data = { aiCounterpoint, sources };
+  await setInsight(`cp:${quoteId}`, data);
+  return data;
+}
+
 app.post("/api/discussions/:quoteId/ai-counterpoint", async (req, res) => {
   const { quoteId }          = req.params;
   const { quoteText, author } = req.body;
@@ -2304,38 +2383,14 @@ app.post("/api/discussions/:quoteId/ai-counterpoint", async (req, res) => {
   if (cached) return res.json(cached);
 
   if (!aiReady()) {
-    const fallback = `Under a critical lens, this quote by ${author} proposes a singular path that glosses over contextual diversity.`;
-    const data = { aiCounterpoint: fallback, sources: [] };
-    await setInsight(`cp:${quoteId}`, data);
-    return res.json(data);
+    // Don't persist a placeholder — it would block real generation later.
+    return res.status(503).json({ error: "AI isn't configured right now. Please try again later." });
   }
 
   try {
-    const prompt = `You are a critical thinker and philosopher. A user is reading this quote:
-"${quoteText}" — ${author}
-
-Search the web for scholarly critiques, philosophical objections, or documented counterarguments to this quote or its underlying ideas. Write a concise, intellectually sharp counterpoint (2–3 sentences). Tone: sophisticated, respectful, engaging.`;
-
-    let response: any;
-    let sources: { title: string; url: string }[] = [];
-    try {
-      response = await generateWithFallback(prompt, { tools: [{ googleSearch: {} }], temperature: 0.7 });
-      const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
-      sources = chunks.map((c: any) => ({ title: c.web?.title || "", url: c.web?.uri || "" }))
-        .filter((s: any) => s.title && s.url).slice(0, 4);
-    } catch (gErr: any) {
-      // Grounded search can fail for non-quota reasons — retry once without tools.
-      // But on a quota/rate-limit error, retrying just wastes more quota: bail.
-      if (isQuotaError(gErr)) throw gErr;
-      response = await generateWithFallback(prompt, { temperature: 0.7 });
-    }
-
-    const aiCounterpoint = response.text?.trim() || "No counterpoint could be generated. Try again.";
-    const data = { aiCounterpoint, sources };
-    await setInsight(`cp:${quoteId}`, data);
-    res.json(data);
+    res.json(await generateAndSaveCounterpoint(quoteId, quoteText, author));
   } catch (err: any) {
-    console.error("[Gemini] Counterpoint error:", err.message);
+    console.error("[ai] Counterpoint error:", err.message);
     const { status, message } = aiError(err);
     res.status(status).json({ error: message });
   }
@@ -2649,11 +2704,110 @@ app.put("/api/admin/ai-config", adminMiddleware, validate(AIConfigSchema), async
 app.post("/api/admin/ai-config/test", adminMiddleware, async (_req, res) => {
   if (!aiReady()) return res.json({ ok: false, provider: aiConfig.provider, reason: `No API key set for ${aiConfig.provider}.` });
   try {
-    const r = await generateWithFallback("Reply with exactly: OK", { temperature: 0 });
+    // Test the SELECTED provider only (no cross-provider fallback), so the admin
+    // sees whether this provider/key actually works.
+    const r = aiConfig.provider === "openai"
+      ? await generateOpenAI("Reply with exactly: OK", { temperature: 0 })
+      : await generateGemini("Reply with exactly: OK", { temperature: 0 });
     res.json({ ok: true, provider: aiConfig.provider, response: (r.text || "").trim().slice(0, 80) });
   } catch (err: any) {
     res.json({ ok: false, provider: aiConfig.provider, reason: aiError(err).message });
   }
+});
+
+// Generate + save a Deep Dive (shared by the endpoint and the background batch).
+async function generateAndSaveInsights(quote: any, isRuntime: boolean) {
+  const enrichment = await enrichQuoteWithAI(quote);
+  if (!enrichment) return null;
+  if (isRuntime) await updateRuntimeQuote(quote.id, { enrichment });
+  else await setInsight(quote.id, enrichment);
+  return enrichment;
+}
+
+// ── Background AI batch ───────────────────────────────────────────────────────
+// Pre-generates Deep Dives + counterpoints a few quotes at a time (most-viewed
+// first), so visitors read saved copies instead of spending AI quota on clicks.
+// Budget is counted in AI-generated QUOTES per day (each = up to 2 AI calls) and
+// stored in the DB so restarts/cold starts don't reset it. Stops for the day on
+// the first quota error. Set AI_BATCH_PER_DAY=0 to turn it off.
+const AI_BATCH_PER_DAY   = Math.max(0, Number(process.env.AI_BATCH_PER_DAY ?? 8));
+const AI_BATCH_TICK_MS   = 20 * 60 * 1000;   // one quote every 20 min while the server is awake
+const batchState = { running: false, lastRun: "", lastResult: "", stoppedForDay: "" };
+
+const todayKey = () => new Date().toISOString().slice(0, 10);
+async function batchUsedToday(): Promise<number> {
+  return (await getInsight(`batch:${todayKey()}`))?.count ?? 0;
+}
+
+async function quotesNeedingAI(limit: number) {
+  const seeds = getEnrichedQuotes();
+  const all: any[] = await getPublishedSnapshot();
+  const byId = new Map<string, any>();
+  for (const q of all) byId.set(q.id, q);
+  for (const q of seeds) if (!byId.has(q.id)) byId.set(q.id, q);
+  // Most-viewed first, then everything else.
+  const top = (await getTopViewedQuotes(500).catch(() => [])).map((r) => r.quote_id);
+  const order = [...top, ...byId.keys()].filter((id, i, a) => a.indexOf(id) === i && byId.has(id));
+
+  const seedIds = new Set(seeds.map((sq: any) => sq.id));
+  const { insightIds, cpIds } = await getAICoverage();
+  const out: { quote: any; isRuntime: boolean; needInsights: boolean; needCp: boolean }[] = [];
+  for (const id of order) {
+    if (out.length >= limit) break;
+    const quote = byId.get(id);
+    const isRuntime = !seedIds.has(id);
+    const hasInsights = insightIds.has(id);
+    const hasCp = cpIds.has(id);
+    if (!hasInsights || !hasCp) out.push({ quote, isRuntime, needInsights: !hasInsights, needCp: !hasCp });
+  }
+  return out;
+}
+
+async function runAIBatch(maxQuotes: number, { ignoreDailyBudget = false } = {}) {
+  if (batchState.running) return { ok: false, reason: "A batch is already running." };
+  if (!aiReady()) return { ok: false, reason: "No AI provider configured." };
+  const day = todayKey();
+  if (!ignoreDailyBudget && batchState.stoppedForDay === day) return { ok: false, reason: "AI quota hit earlier today — resuming tomorrow." };
+  batchState.running = true;
+  let done = 0; const errors: string[] = [];
+  try {
+    const used = await batchUsedToday();
+    const allowance = ignoreDailyBudget ? maxQuotes : Math.min(maxQuotes, AI_BATCH_PER_DAY - used);
+    if (allowance <= 0) return { ok: true, done: 0, reason: "Daily batch budget used." };
+    const todo = await quotesNeedingAI(allowance);
+    for (const t of todo) {
+      try {
+        if (t.needInsights) await generateAndSaveInsights(t.quote, t.isRuntime);
+        if (t.needCp) await generateAndSaveCounterpoint(t.quote.id, t.quote.text, t.quote.author);
+        done++;
+        await setInsight(`batch:${day}`, { count: (await batchUsedToday()) + 1 });
+      } catch (e: any) {
+        errors.push(`${t.quote.slug || t.quote.id}: ${aiError(e).message}`);
+        if (isQuotaError(e)) { batchState.stoppedForDay = day; break; }
+      }
+    }
+    return { ok: errors.length === 0, done, remainingToday: Math.max(0, AI_BATCH_PER_DAY - (await batchUsedToday())), errors };
+  } finally {
+    batchState.running = false;
+    batchState.lastRun = new Date().toISOString();
+  }
+}
+
+if (AI_BATCH_PER_DAY > 0) {
+  setInterval(() => {
+    runAIBatch(1)
+      .then((r: any) => { batchState.lastResult = JSON.stringify(r); if (r.done) console.log(`[ai-batch] generated ${r.done}`); })
+      .catch((e) => console.warn("[ai-batch] error:", e?.message));
+  }, AI_BATCH_TICK_MS).unref?.();
+}
+
+// Status + manual run from the admin (or a scheduled ping).
+app.get("/api/admin/ai-batch", adminMiddleware, async (_req, res) => {
+  res.json({ perDay: AI_BATCH_PER_DAY, usedToday: await batchUsedToday(), ...batchState });
+});
+app.post("/api/admin/ai-batch/run", adminMiddleware, async (req, res) => {
+  const count = Math.min(50, Math.max(1, Number(req.query.count) || 5));
+  res.json(await runAIBatch(count, { ignoreDailyBudget: req.query.force === "1" }));
 });
 
 // ── Quote Insights ────────────────────────────────────────────────────────────
@@ -2689,14 +2843,9 @@ app.get("/api/quotes/:quoteId/insights", async (req, res) => {
   }
 
   try {
-    const enrichment = await enrichQuoteWithAI(quote);
+    const enrichment = await generateAndSaveInsights(quote, !!runtimeQ);
     if (!enrichment) {
       return res.json({ authorBio: null, quoteMeaning: null, historicalContext: null, relatedWorks: [], webReferences: [] });
-    }
-    if (runtimeQ) {
-      await updateRuntimeQuote(quote.id, { enrichment });
-    } else {
-      await setInsight(quoteId, enrichment);
     }
     res.json(enrichment);
   } catch (err: any) {
@@ -3159,6 +3308,37 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
   });
 }
 
+// ── Social cards: the same design as the Share button, rendered server-side ───
+// Public URL: /api/og/card/:slug?format=square&theme=green  (defaults shown)
+// Used for posting via Buffer (needs a public image URL) and for og:image.
+let ogLogo: any = null; let ogLogoTried = false;
+async function getOgLogo() {
+  if (ogLogoTried) return ogLogo;
+  ogLogoTried = true;
+  try { ogLogo = await loadImage(path.resolve(process.cwd(), "public/logo.svg")); }
+  catch (e) { console.warn("[og] logo not loaded — using text fallback", e); }
+  return ogLogo;
+}
+if (createCanvas) { setCanvasFactory((w, h) => createCanvas(w, h)); setRenderScale(1); }
+
+async function buildQuoteCardPng(quote: any, format: CardFormat, theme: CardTheme): Promise<Buffer> {
+  if (!createCanvas) return Buffer.alloc(0);
+  const cfg = CARD_FORMATS[format];
+  const canvas = createCanvas(cfg.w, cfg.h);
+  const q = { ...quote, tags: quote.tags || [] };
+  drawQuoteCard(canvas, q, format, theme, await getOgLogo());
+  return canvas.toBuffer("image/png");
+}
+
+async function buildTextCardPng(content: TextCardContent, format: CardFormat, theme: CardTheme): Promise<Buffer> {
+  if (!createCanvas) return Buffer.alloc(0);
+  const cfg = CARD_FORMATS[format];
+  const canvas = createCanvas(cfg.w, cfg.h);
+  drawTextCard(canvas, content, format, theme, await getOgLogo());
+  return canvas.toBuffer("image/png");
+}
+
+// Legacy cream link-preview card (kept as a fallback; og:image now uses the dark card).
 function buildQuoteOg(quote: { text: string; author: string; year?: number; tags?: string[]; category?: string }): Buffer {
   if (!createCanvas) return Buffer.alloc(0);
   const canvas = createCanvas(OG_W, OG_H); const ctx = canvas.getContext("2d");
@@ -3265,7 +3445,54 @@ app.get("/api/og/quote/:slug", async (req, res) => {
   }
   const quote = await resolvePublishedQuote(req.params.slug);
   if (!quote) return res.status(404).json({ error: "Quote not found" });
-  try { sendOg(res, buildQuoteOg(quote), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
+  try { sendOg(res, await buildQuoteCardPng(quote, "og", "green"), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
+});
+
+// Square / story / portrait social cards, e.g.
+//   /api/og/card/<slug>                      → 1080×1080, green (dark)
+//   /api/og/card/<slug>?format=story&theme=dark
+app.get("/api/og/card/:slug", async (req, res) => {
+  const format = String(req.query.format || "square") as CardFormat;
+  const theme  = String(req.query.theme  || "green")  as CardTheme;
+  if (!(format in CARD_FORMATS)) return res.status(400).json({ error: `format must be one of: ${Object.keys(CARD_FORMATS).join(", ")}` });
+  if (!(theme in CARD_THEMES))   return res.status(400).json({ error: `theme must be one of: ${Object.keys(CARD_THEMES).join(", ")}` });
+  const card = String(req.query.card || "quote");
+  if (!["quote", "context", "author", "counterpoint"].includes(card)) {
+    return res.status(400).json({ error: "card must be one of: quote, context, author, counterpoint" });
+  }
+  const quote: any = await resolvePublishedQuote(req.params.slug);
+  if (!quote) return res.status(404).json({ error: "Quote not found" });
+
+  // Cards 2–4 use the bundle saved from the admin "Social Content" generator,
+  // so posting never re-calls the AI. Cache key includes its updated_at so a
+  // regenerated bundle shows up immediately.
+  let bundle: any = null;
+  if (card !== "quote") {
+    bundle = await getSocialContent(quote.id).catch(() => null);
+    if (!bundle && card !== "context") {
+      return res.status(404).json({ error: "No saved social bundle for this quote — generate it in Control panel → Quotes first." });
+    }
+  }
+  const cacheKey = `card:${req.params.slug}:${card}:${format}:${theme}:${bundle?.updated_at || ""}`;
+  if (ogCache.has(cacheKey)) {
+    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
+    return res.send(ogCache.get(cacheKey)!);
+  }
+  try {
+    if (card === "quote") return sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey);
+    let content: TextCardContent | null = null;
+    if (card === "context") {
+      const ctx = (bundle?.context || quote.context || "").trim();
+      if (ctx) content = { kicker: "CONTEXT", body: ctx, bodyStyle: "serif" };
+    } else if (card === "author") {
+      content = { kicker: "ABOUT THE AUTHOR", heading: quote.author, subheading: bundle.author_line || "", body: bundle.author_bio || "", bodyStyle: "sans" };
+    } else {
+      const cp = (bundle.counterpoint || "").trim();
+      if (cp) content = { kicker: "COUNTERPOINT", body: cp, bodyStyle: "serif", bodyItalic: true };
+    }
+    if (!content) return res.status(404).json({ error: `This quote has no ${card} text yet.` });
+    sendOg(res, await buildTextCardPng(content, format, theme), cacheKey);
+  } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/og/tag/:tag", (req, res) => {

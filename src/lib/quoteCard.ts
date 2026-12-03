@@ -17,7 +17,8 @@ export type Format =
   | "twitter"     // 1.91:1 — X / Twitter
   | "linkedin"    // 1.91:1 — LinkedIn
   | "pinterest"   // 2:3   — Pinterest
-  | "instagram45";// 4:5   — Instagram portrait
+  | "instagram45"// 4:5   — Instagram portrait
+  | "og";         // 1.91:1 — link previews (og:image), server-rendered
 
 export const FORMATS: Record<Format, { platform: string; w: number; h: number; pad: number }> = {
   square:       { platform: "Instagram / Facebook", w: 1080, h: 1080, pad: 88  },
@@ -26,6 +27,7 @@ export const FORMATS: Record<Format, { platform: string; w: number; h: number; p
   linkedin:     { platform: "LinkedIn",             w: 1200, h: 627,  pad: 76  },
   pinterest:    { platform: "Pinterest",            w: 1000, h: 1500, pad: 90  },
   instagram45:  { platform: "Instagram (4:5)",      w: 1080, h: 1350, pad: 92  },
+  og:           { platform: "Link preview",         w: 1200, h: 630,  pad: 72  },
 };
 
 // ── Themes ──────────────────────────────────────────────────────────────────--
@@ -84,11 +86,19 @@ function fitText(
   return { size: minPt, lines: wrapText(ctx, text, maxWidth) };
 }
 
+// Offscreen-canvas factory. Browser default uses the DOM; the server swaps in
+// @napi-rs/canvas via setCanvasFactory() so the same cards render server-side
+// (public /api/og/card/* images for Buffer / social posting).
+let makeCanvas: (w: number, h: number) => HTMLCanvasElement = (w, h) => {
+  const c = document.createElement("canvas");
+  c.width = w; c.height = h;
+  return c;
+};
+export function setCanvasFactory(fn: (w: number, h: number) => any) { makeCanvas = fn; }
+
 // Colorise a loaded image to a flat colour via offscreen canvas compositing
 export function tintedImage(src: HTMLImageElement, color: string, targetW: number, targetH: number): HTMLCanvasElement {
-  const tmp = document.createElement("canvas");
-  tmp.width  = targetW;
-  tmp.height = targetH;
+  const tmp = makeCanvas(targetW, targetH);
   const tc = tmp.getContext("2d")!;
   tc.drawImage(src, 0, 0, targetW, targetH);
   tc.globalCompositeOperation = "source-in";
@@ -160,8 +170,13 @@ function drawKicker(ctx: CanvasRenderingContext2D, label: string, PAD: number, c
   return PAD + pillH;
 }
 
+// Output scale: 2× in the browser for crisp downloads; the server renders at 1×
+// (exact platform pixel sizes, e.g. 1080×1080) via setRenderScale(1).
+let RENDER_SCALE = 2;
+export function setRenderScale(n: number) { RENDER_SCALE = n; }
+
 function setupCanvas(canvas: HTMLCanvasElement, cfg: { w: number; h: number }, t: typeof THEMES[Theme]) {
-  const DPR = 2;
+  const DPR = RENDER_SCALE;
   canvas.width = cfg.w * DPR;
   canvas.height = cfg.h * DPR;
   const ctx = canvas.getContext("2d")!;
