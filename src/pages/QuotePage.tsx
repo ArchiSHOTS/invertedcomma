@@ -154,6 +154,8 @@ export default function QuotePage() {
   const [aiSources, setAiSources] = useState<{ title: string; url: string }[]>([]);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
   const [counterpointError, setCounterpointError] = useState("");
+  // Members get a monthly allowance of AI generations; guests must sign in.
+  const [genQuota, setGenQuota] = useState<{ unlimited?: boolean; remaining?: number; limit?: number } | null>(null);
   const [isLoadingComments, setIsLoadingComments] = useState(false);
 
   // Cover image (book cover or movie poster)
@@ -318,18 +320,44 @@ export default function QuotePage() {
     } finally { setIsLoadingComments(false); }
   };
 
+  const refreshGenQuota = () => {
+    if (!isLoggedIn) { setGenQuota(null); return; }
+    fetch("/api/me/generations", { headers: authHeaders() })
+      .then(r => r.ok ? r.json() : null)
+      .then(d => setGenQuota(d && d.loggedIn ? d : null))
+      .catch(() => {});
+  };
+  useEffect(refreshGenQuota, [isLoggedIn]);
+
+  // Guests are sent to sign in (and back here) before any AI generation.
+  const requireLoginForAI = (force = false) => {
+    if (!force && isLoggedIn) return true;
+    navigate(`/auth/login?next=${encodeURIComponent(location.pathname)}`);
+    return false;
+  };
+
+  const quotaNote = !isLoggedIn
+    ? "Sign in to generate — members get 10 free AI generations a month."
+    : genQuota && !genQuota.unlimited && typeof genQuota.remaining === "number"
+      ? `${genQuota.remaining} of ${genQuota.limit} AI generations left this month.`
+      : "";
+
   const generateCounterpoint = async (id: string, text: string, author: string) => {
     setIsGeneratingAi(true);
     setCounterpointError("");
     try {
+      if (!requireLoginForAI()) return;
       const res = await fetch(`/api/discussions/${id}/ai-counterpoint`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
+        method: "POST", headers: authHeaders(),
         body: JSON.stringify({ quoteText: text, author }),
       });
       const d = await res.json();
       if (res.ok) {
         setAiCounterpoint(d.aiCounterpoint || null);
         setAiSources(d.sources || []);
+        refreshGenQuota();
+      } else if (d.code === "login_required") {
+        requireLoginForAI(true);
       } else {
         setCounterpointError(d.error || "Could not generate a counterpoint. Try again.");
       }
@@ -356,10 +384,14 @@ export default function QuotePage() {
     setIsLoadingInsights(true);
     setInsightsError("");
     try {
-      const res = await fetch(`/api/quotes/${id}/insights`);
+      if (!requireLoginForAI()) return;
+      const res = await fetch(`/api/quotes/${id}/insights`, { headers: authHeaders() });
       const data = await res.json();
       if (res.ok && data.authorBio) {
         setInsights(data);
+        refreshGenQuota();
+      } else if (data.code === "login_required") {
+        requireLoginForAI(true);
       } else if (!res.ok) {
         setInsightsError(data.error || "Couldn't generate the deep dive. Please try again.");
       } else {
@@ -847,8 +879,9 @@ export default function QuotePage() {
                           style={{ background: BRAND }}
                         >
                           {isLoadingInsights ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                          {isLoadingInsights ? "Generating…" : "Generate Deep Dive"}
+                          {isLoadingInsights ? "Generating…" : isLoggedIn ? "Generate Deep Dive" : "Sign in to generate"}
                         </button>
+                        {quotaNote && <p className="text-[11px] text-stone-400">{quotaNote}</p>}
                         {insightsError && (
                           <p className="text-xs text-red-400">{insightsError}</p>
                         )}
@@ -919,8 +952,9 @@ export default function QuotePage() {
                           style={{ background: BRAND }}
                         >
                           {isGeneratingAi ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Sparkles className="w-4 h-4" />}
-                          {isGeneratingAi ? "Searching…" : "Find Counterpoint"}
+                          {isGeneratingAi ? "Searching…" : isLoggedIn ? "Find Counterpoint" : "Sign in to generate"}
                         </button>
+                        {quotaNote && <p className="text-[11px] text-stone-400">{quotaNote}</p>}
                         {counterpointError && (
                           <p className="text-xs text-red-400">{counterpointError}</p>
                         )}

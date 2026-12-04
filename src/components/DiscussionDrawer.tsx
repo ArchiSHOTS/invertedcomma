@@ -19,6 +19,7 @@ export default function DiscussionDrawer({ quote, isOpen, onClose }: DiscussionD
   const [isAdminToggle, setIsAdminToggle] = useState(false);
   const [isLoadingComments, setIsLoadingComments] = useState(false);
   const [isGeneratingAi, setIsGeneratingAi] = useState(false);
+  const [aiError, setAiError] = useState("");
   const turnstile = useTurnstile();
 
   useEffect(() => {
@@ -88,16 +89,21 @@ export default function DiscussionDrawer({ quote, isOpen, onClose }: DiscussionD
 
   const handleGenerateAiCounterpoint = async () => {
     setIsGeneratingAi(true);
+    setAiError("");
     try {
       const res = await fetch(`/api/discussions/${quote.id}/ai-counterpoint`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: `Bearer ${localStorage.getItem("ic_token") ?? ""}` },
         body: JSON.stringify({ quoteText: quote.text, author: quote.author }),
       });
+      const data = await res.json().catch(() => ({}));
       if (res.ok) {
-        const data = await res.json();
         setAiCounterpoint(data.aiCounterpoint || null);
         setAiSources(data.sources || []);
+      } else if (data.code === "login_required") {
+        window.location.href = `/auth/login?next=${encodeURIComponent(window.location.pathname)}`;
+      } else if (data.error) {
+        setAiError(data.error);
       }
     } catch (err) {
       console.error("Error generating AI counterpoint:", err);
@@ -219,6 +225,7 @@ export default function DiscussionDrawer({ quote, isOpen, onClose }: DiscussionD
                   <Sparkles className="w-3.5 h-3.5" />
                   {isGeneratingAi ? "Searching…" : "Find Counterpoint"}
                 </button>
+                {aiError && <p className="text-[11px] text-red-500">{aiError}</p>}
               </div>
             )}
           </div>
