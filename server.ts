@@ -412,7 +412,8 @@ if (IS_PROD && process.env.JWT_SECRET === "ic-dev-secret-change-in-production") 
 type AIProvider = "gemini" | "openai" | "groq";
 const AI_PROVIDERS: AIProvider[] = ["gemini", "groq", "openai"]; // fallback order
 // Newest cost-efficient models first; 2.5 kept as a last fallback.
-const GEMINI_MODELS = ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"];
+// Cheapest first: 3.1 Flash-Lite is the lowest-cost Gemini 3 model.
+const GEMINI_MODELS = ["gemini-3.1-flash-lite", "gemini-3.5-flash-lite", "gemini-2.5-flash-lite"];
 const DEFAULT_OPENAI_MODEL = "gpt-4o-mini";
 // Groq: free tier, OpenAI-compatible API. No web search, so no source links.
 const DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b";
@@ -472,11 +473,46 @@ async function loadAIConfig() {
 // so every existing caller (which reads response.text / groundingChunks) works
 // against either provider. OpenAI has no built-in web grounding, so its
 // candidates are empty (no sources) — callers degrade to model-supplied links.
+// ── Cost routing ──────────────────────────────────────────────────────────────
+// Gemini is paid (prepaid credit) but can search the web, so it's reserved for
+// FACT work (Deep Dives, author bios, attribution, anatomy). Plain TEXT work
+// (counterpoints, proofreading, extraction) goes to Groq (free) first.
+// A daily Gemini call cap keeps spend predictable; past it, fact work falls
+// back to Groq too. GEMINI_DAILY_CAP=0 disables the cap.
+type AITask = "facts" | "text";
+const GEMINI_DAILY_CAP = Math.max(0, Number(process.env.GEMINI_DAILY_CAP ?? 15));
+const geminiUsage = { day: "", count: -1 };
+async function geminiUsedToday(): Promise<number> {
+  const day = new Date().toISOString().slice(0, 10);
+  if (geminiUsage.day !== day || geminiUsage.count < 0) {
+    geminiUsage.day = day;
+    geminiUsage.count = (await getInsight(`aiusage:gemini:${day}`).catch(() => null))?.count ?? 0;
+  }
+  return geminiUsage.count;
+}
+async function countGeminiCall() {
+  const n = (await geminiUsedToday()) + 1;
+  geminiUsage.count = n;
+  setInsight(`aiusage:gemini:${geminiUsage.day}`, { count: n }).catch(() => {});
+}
+async function geminiBudgetLeft(reserve = 0): Promise<boolean> {
+  if (!GEMINI_DAILY_CAP) return true;
+  return (await geminiUsedToday()) < GEMINI_DAILY_CAP - reserve;
+}
+
 async function generateWithFallback(
   contents: string | any[],
   config: Record<string, any> = {},
+  task: AITask = "facts",
 ): Promise<any> {
-  const primary = aiConfig.provider;
+  let primary: AIProvider = aiConfig.provider;
+  if (primary === "gemini") {
+    if (task === "text" && providerReady("groq")) primary = "groq";
+    else if (!(await geminiBudgetLeft()) && providerReady("groq")) {
+      console.log("[ai] Gemini daily cap reached — using Groq");
+      primary = "groq";
+    }
+  }
   try {
     return await runProvider(primary, contents, config);
   } catch (err: any) {
@@ -495,7 +531,8 @@ async function generateWithFallback(
 }
 
 function runProvider(p: AIProvider, contents: string | any[], config: Record<string, any>) {
-  return p === "gemini" ? generateGemini(contents, config) : generateOpenAI(contents, config, p);
+  if (p === "gemini") { countGeminiCall(); return generateGemini(contents, config); }
+  return generateOpenAI(contents, config, p);
 }
 
 function isLocationError(err: any): boolean {
@@ -754,7 +791,7 @@ ${JSON.stringify(items.map(q => ({ id: q.id, text: q.text })), null, 1)}
 Return ONLY a JSON array, one object per quote, no commentary:
 [{"id":"<the id>","hasIssue":true|false,"suggestedText":"<full corrected text, or the original unchanged>","reason":"<short reason, empty if no issue>"}]`;
 
-  const res = await generateWithFallback(prompt, { temperature: 0, responseMimeType: "application/json" });
+  const res = await generateWithFallback(prompt, { temperature: 0, responseMimeType: "application/json" }, "text");
   const parsed = extractJsonArray((res.text || "").trim());
 
   return parsed
@@ -2378,7 +2415,7 @@ Search the web for scholarly critiques, philosophical objections, or documented 
   let response: any;
   let sources: { title: string; url: string }[] = [];
   try {
-    response = await generateWithFallback(prompt, { tools: [{ googleSearch: {} }], temperature: 0.7 });
+    response = await generateWithFallback(prompt, { tools: [{ googleSearch: {} }], temperature: 0.7 }, "text");
     const chunks = response.candidates?.[0]?.groundingMetadata?.groundingChunks || [];
     sources = chunks.map((c: any) => ({ title: c.web?.title || "", url: c.web?.uri || "" }))
       .filter((s: any) => s.title && s.url).slice(0, 4);
@@ -2386,7 +2423,7 @@ Search the web for scholarly critiques, philosophical objections, or documented 
     // Grounded search can fail for non-quota reasons — retry once without tools.
     // But on a quota/rate-limit error, retrying just wastes more quota: bail.
     if (isQuotaError(gErr)) throw gErr;
-    response = await generateWithFallback(prompt, { temperature: 0.7 });
+    response = await generateWithFallback(prompt, { temperature: 0.7 }, "text");
   }
   const aiCounterpoint = response.text?.trim();
   if (!aiCounterpoint) throw new Error("Empty counterpoint from AI");
@@ -2511,7 +2548,7 @@ Return a valid JSON array:
 
 Extract 3-10 quotes. Return ONLY the JSON array.`;
 
-      const response = await generateWithFallback(prompt, { temperature: 0.3, responseMimeType: "application/json" });
+      const response = await generateWithFallback(prompt, { temperature: 0.3, responseMimeType: "application/json" }, "text");
       extracted = extractJsonArray(response.text || "[]");
       if (extracted.length === 0) {
         console.warn(`[extract-youtube] transcript path returned 0 quotes for ${videoId}, raw length=${(response.text || "").length}`);
@@ -2601,7 +2638,7 @@ Return ONLY a valid JSON array:
 
 Extract 3-15 quotes. Return ONLY the JSON array.`;
 
-    const response  = await generateWithFallback(prompt, { temperature: 0.2, responseMimeType: "application/json" });
+    const response  = await generateWithFallback(prompt, { temperature: 0.2, responseMimeType: "application/json" }, "text");
     const extracted = extractJsonArray(response.text || "[]");
     res.json({ ok: true, quotes: extracted, count: extracted.length });
   } catch (error: any) {
@@ -2762,7 +2799,9 @@ async function generateAndSaveInsights(quote: any, isRuntime: boolean) {
 // Budget is counted in AI-generated QUOTES per day (each = up to 2 AI calls) and
 // stored in the DB so restarts/cold starts don't reset it. Stops for the day on
 // the first quota error. Set AI_BATCH_PER_DAY=0 to turn it off.
-const AI_BATCH_PER_DAY   = Math.max(0, Number(process.env.AI_BATCH_PER_DAY ?? 8));
+const AI_BATCH_PER_DAY   = Math.max(0, Number(process.env.AI_BATCH_PER_DAY ?? 30));
+// Gemini calls kept back each day for visitors' Deep Dive clicks and admin work.
+const BATCH_GEMINI_RESERVE = 5;
 const AI_BATCH_TICK_MS   = 20 * 60 * 1000;   // one quote every 20 min while the server is awake
 const batchState = { running: false, lastRun: "", lastResult: "", stoppedForDay: "" };
 
@@ -2771,7 +2810,7 @@ async function batchUsedToday(): Promise<number> {
   return (await getInsight(`batch:${todayKey()}`))?.count ?? 0;
 }
 
-async function quotesNeedingAI(limit: number) {
+async function quotesNeedingAI(limit: number, { cpOnly = false } = {}) {
   const seeds = getEnrichedQuotes();
   const all: any[] = await getPublishedSnapshot();
   const byId = new Map<string, any>();
@@ -2790,7 +2829,7 @@ async function quotesNeedingAI(limit: number) {
     const isRuntime = !seedIds.has(id);
     const hasInsights = insightIds.has(id);
     const hasCp = cpIds.has(id);
-    if (!hasInsights || !hasCp) out.push({ quote, isRuntime, needInsights: !hasInsights, needCp: !hasCp });
+    if (cpOnly ? !hasCp : (!hasInsights || !hasCp)) out.push({ quote, isRuntime, needInsights: !hasInsights, needCp: !hasCp });
   }
   return out;
 }
@@ -2806,10 +2845,15 @@ async function runAIBatch(maxQuotes: number, { ignoreDailyBudget = false } = {})
     const used = await batchUsedToday();
     const allowance = ignoreDailyBudget ? maxQuotes : Math.min(maxQuotes, AI_BATCH_PER_DAY - used);
     if (allowance <= 0) return { ok: true, done: 0, reason: "Daily batch budget used." };
-    const todo = await quotesNeedingAI(allowance);
+    // Deep Dives use Gemini (paid, web-grounded). When today's Gemini budget is
+    // spent, keep going with counterpoints only (Groq, free) and leave Deep
+    // Dives for a later day rather than writing them without web checks.
+    const deepDivesAllowed = providerReady("groq") ? await geminiBudgetLeft(BATCH_GEMINI_RESERVE) : true;
+    const todo = await quotesNeedingAI(allowance, { cpOnly: !deepDivesAllowed });
     for (const t of todo) {
       try {
-        if (t.needInsights) await generateAndSaveInsights(t.quote, t.isRuntime);
+        if (t.needInsights && deepDivesAllowed && (await geminiBudgetLeft(BATCH_GEMINI_RESERVE)))
+          await generateAndSaveInsights(t.quote, t.isRuntime);
         if (t.needCp) await generateAndSaveCounterpoint(t.quote.id, t.quote.text, t.quote.author);
         done++;
         await setInsight(`batch:${day}`, { count: (await batchUsedToday()) + 1 });
@@ -2835,7 +2879,7 @@ if (AI_BATCH_PER_DAY > 0) {
 
 // Status + manual run from the admin (or a scheduled ping).
 app.get("/api/admin/ai-batch", adminMiddleware, async (_req, res) => {
-  res.json({ perDay: AI_BATCH_PER_DAY, usedToday: await batchUsedToday(), ...batchState });
+  res.json({ perDay: AI_BATCH_PER_DAY, usedToday: await batchUsedToday(), geminiCap: GEMINI_DAILY_CAP, geminiUsedToday: await geminiUsedToday(), ...batchState });
 });
 app.post("/api/admin/ai-batch/run", adminMiddleware, async (req, res) => {
   const count = Math.min(50, Math.max(1, Number(req.query.count) || 5));
