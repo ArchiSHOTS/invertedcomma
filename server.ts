@@ -1042,6 +1042,61 @@ async function authMiddleware(req: express.Request, res: express.Response, next:
   next();
 }
 
+// ── Visitor generation quota ──────────────────────────────────────────────────
+// Reading a saved Deep Dive / counterpoint is free for everyone. GENERATING a
+// new one (an AI call) needs an account, and each member can generate for up to
+// VISITOR_MONTHLY_GENERATIONS quotes per calendar month (UTC). Deep Dive +
+// counterpoint on the same quote count once. Admins/moderators are unlimited.
+const VISITOR_MONTHLY_GENERATIONS = Math.max(0, Number(process.env.VISITOR_MONTHLY_GENERATIONS ?? 10));
+
+async function optionalUser(req: express.Request) {
+  const token = (req.headers.authorization || "").replace("Bearer ", "").trim();
+  if (!token) return null;
+  const payload = verifyToken(token);
+  if (!payload) return null;
+  const user = await getUserById(payload.sub);
+  if (!user || tokenVersionStale(payload, user)) return null;
+  return user;
+}
+
+function quotaKey(userId: string) {
+  return `genquota:${userId}:${new Date().toISOString().slice(0, 7)}`;
+}
+function nextMonthStart() {
+  const d = new Date();
+  return new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)).toISOString().slice(0, 10);
+}
+
+type QuotaCheck =
+  | { ok: true; userId: string | null; unlimited: boolean; used: number }
+  | { ok: false; status: number; body: Record<string, any> };
+
+async function checkGenerationQuota(req: express.Request, quoteId: string): Promise<QuotaCheck> {
+  const user: any = await optionalUser(req);
+  if (!user) {
+    return { ok: false, status: 401, body: { code: "login_required", error: "Please sign in to generate a Deep Dive or counterpoint." } };
+  }
+  if (user.role === "admin" || user.role === "moderator") return { ok: true, userId: user.id, unlimited: true, used: 0 };
+  const rec = (await getInsight(quotaKey(user.id)).catch(() => null)) || { ids: [] };
+  const ids: string[] = Array.isArray(rec.ids) ? rec.ids : [];
+  if (ids.includes(quoteId)) return { ok: true, userId: user.id, unlimited: false, used: ids.length };
+  if (ids.length >= VISITOR_MONTHLY_GENERATIONS) {
+    return { ok: false, status: 429, body: {
+      code: "limit_reached", limit: VISITOR_MONTHLY_GENERATIONS, resetsOn: nextMonthStart(),
+      error: `You've used all ${VISITOR_MONTHLY_GENERATIONS} AI generations for this month. They reset on ${nextMonthStart()}.`,
+    } };
+  }
+  return { ok: true, userId: user.id, unlimited: false, used: ids.length };
+}
+
+async function recordGeneration(q: QuotaCheck, quoteId: string) {
+  if (!q.ok || q.unlimited || !q.userId) return;
+  const key = quotaKey(q.userId);
+  const rec = (await getInsight(key).catch(() => null)) || { ids: [] };
+  const ids: string[] = Array.isArray(rec.ids) ? rec.ids : [];
+  if (!ids.includes(quoteId)) { ids.push(quoteId); await setInsight(key, { ids }); }
+}
+
 async function adminMiddlewareFn(req: express.Request, res: express.Response, next: express.NextFunction) {
   const token = (req.headers.authorization || "").replace("Bearer ", "").trim();
   if (!token) return res.status(401).json({ error: "Unauthorized" });
@@ -2446,8 +2501,13 @@ app.post("/api/discussions/:quoteId/ai-counterpoint", async (req, res) => {
     return res.status(503).json({ error: "AI isn't configured right now. Please try again later." });
   }
 
+  const quota = await checkGenerationQuota(req, quoteId);
+  if (quota.ok === false) return res.status(quota.status).json(quota.body);
+
   try {
-    res.json(await generateAndSaveCounterpoint(quoteId, quoteText, author));
+    const data = await generateAndSaveCounterpoint(quoteId, quoteText, author);
+    await recordGeneration(quota, quoteId);
+    res.json(data);
   } catch (err: any) {
     console.error("[ai] Counterpoint error:", err.message);
     const { status, message } = aiError(err);
@@ -2704,6 +2764,16 @@ app.get("/api/debug/ai", async (_req, res) => {
   }
 });
 
+// How many AI generations the signed-in member has left this month.
+app.get("/api/me/generations", async (req, res) => {
+  const user: any = await optionalUser(req);
+  if (!user) return res.json({ loggedIn: false, limit: VISITOR_MONTHLY_GENERATIONS });
+  if (user.role === "admin" || user.role === "moderator") return res.json({ loggedIn: true, unlimited: true });
+  const rec = (await getInsight(quotaKey(user.id)).catch(() => null)) || { ids: [] };
+  const used = Array.isArray(rec.ids) ? rec.ids.length : 0;
+  res.json({ loggedIn: true, limit: VISITOR_MONTHLY_GENERATIONS, used, remaining: Math.max(0, VISITOR_MONTHLY_GENERATIONS - used), resetsOn: nextMonthStart() });
+});
+
 // ── Admin: AI provider configuration ──────────────────────────────────────────
 // API keys are never returned to the client — only a masked "set + last 4".
 function maskKey(k: string) {
@@ -2918,11 +2988,15 @@ app.get("/api/quotes/:quoteId/insights", async (req, res) => {
     return res.json({ authorBio: null, quoteMeaning: null, historicalContext: null, relatedWorks: [], webReferences: [] });
   }
 
+  const quota = await checkGenerationQuota(req, quote.id);
+  if (quota.ok === false) return res.status(quota.status).json(quota.body);
+
   try {
     const enrichment = await generateAndSaveInsights(quote, !!runtimeQ);
     if (!enrichment) {
       return res.json({ authorBio: null, quoteMeaning: null, historicalContext: null, relatedWorks: [], webReferences: [] });
     }
+    await recordGeneration(quota, quote.id);
     res.json(enrichment);
   } catch (err: any) {
     console.error("[Gemini] Insights error:", err.message);
