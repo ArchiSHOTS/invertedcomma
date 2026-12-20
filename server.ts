@@ -106,6 +106,10 @@ import { getEgressMetrics, recordEndpointDbRead } from "./egress-metrics.ts";
 const app = express();
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
+// Render (and any CDN in front of it) are reverse proxies. Without this every
+// visitor shares the proxy's IP, so rate limits act globally and
+// express-rate-limit logs ERR_ERL_UNEXPECTED_X_FORWARDED_FOR.
+app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS ?? 1));
 
 // ── Compression: gzip/brotli all responses — JSON quote payloads shrink ~70-80%,
 // the single biggest lever on Neon egress short of paginating /api/quotes.
@@ -3790,7 +3794,19 @@ async function startServer() {
     registerSocialMetaRoutes(renderShell);
     // index: false — let the catch-all below inject meta tags into "/" too,
     // instead of express.static serving dist/index.html as-is.
-    app.use(express.static(distPath, { index: false }));
+    app.use(express.static(distPath, {
+      index: false,
+      // Vite's /assets/* files are content-hashed, so they can be cached
+      // forever. Everything else (favicons, brand PNGs) gets a day. Before
+      // this, all of it was max-age=0 and revalidated on every page view.
+      setHeaders(res, filePath) {
+        if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        } else {
+          res.setHeader("Cache-Control", "public, max-age=86400");
+        }
+      },
+    }));
     app.get("*", async (req, res) => {
       const html = await renderShell(req.originalUrl);
       res.send(injectMetaTags(html, {

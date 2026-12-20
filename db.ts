@@ -844,7 +844,11 @@ export async function updateRuntimeQuote(id: string, fields: any) {
   const { rows } = await pool.query(
     `UPDATE runtime_quotes SET ${sets.join(",")} WHERE id=$${i} OR slug=$${i} RETURNING *`, vals
   );
-  invalidateRuntimeQuotesCache();
+  // `enrichment` (Deep Dive) is not part of the published snapshot (LIST_COLS),
+  // so an enrichment-only save must not trigger a full ~4 MB snapshot re-read
+  // from Neon. The AI batch saves one every 20 min, which did exactly that.
+  const onlyEnrichment = Object.keys(fields).every((k) => k === "enrichment" || fields[k] === undefined);
+  if (!onlyEnrichment) invalidateRuntimeQuotesCache();
   return rows[0] ?? null;
 }
 
