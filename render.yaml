@@ -19,6 +19,12 @@ services:
         generateValue: true    # Render generates a strong random value
       - key: GEMINI_API_KEY
         sync: false            # set manually in dashboard (secret)
+      # Cloudflare cache purge on quote edits (optional; see docs/FREE-TIER-HOSTING.md).
+      # Token needs only Zone → Cache Purge → Purge permission.
+      - key: CLOUDFLARE_ZONE_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
 
 # Keep-alive: Render no longer offers a free Cron Job tier. Instead, an external
 # free scheduler (cron-job.org) pings /api/health every 10 minutes so this free

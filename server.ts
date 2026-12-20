@@ -5,7 +5,7 @@ import dotenv from "dotenv";
 import helmet from "helmet";
 import compression from "compression";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { z, ZodSchema } from "zod";
 
 // @napi-rs/canvas — server-side PNG generation for OG images
@@ -103,6 +103,7 @@ import {
 } from "./published-snapshot.ts";
 import { getEgressMetrics, recordEndpointDbRead } from "./egress-metrics.ts";
 import { purgeQuotes, quoteCacheTag } from "./cdn-purge.ts";
+import { usageCounter, startUsageMonitor, getUsage } from "./usage-monitor.ts";
 
 const app = express();
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
@@ -114,6 +115,8 @@ app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS ?? 1));
 
 // ── Compression: gzip/brotli all responses — JSON quote payloads shrink ~70-80%,
 // the single biggest lever on Neon egress short of paginating /api/quotes.
+// Counts bytes actually sent (post-compression) for the free-tier usage alarm.
+app.use(usageCounter());
 app.use(compression());
 
 // ── Security: HTTP headers ────────────────────────────────────────────────────
@@ -177,11 +180,17 @@ app.use("/api", (err: any, req: express.Request, res: express.Response, next: ex
 });
 
 // ── Security: Rate limiting ───────────────────────────────────────────────────
+// Behind Cloudflare, req.ip is a Cloudflare edge IP shared by many visitors;
+// CF-Connecting-IP carries the real one. (Spoofing it only lets a client dodge
+// its own limit, which changing IP does anyway.)
+const clientKey = (req: express.Request) =>
+  ipKeyGenerator(String(req.headers["cf-connecting-ip"] || req.ip || ""));
 // Generic: 120 req / minute per IP
 const generalLimiter = rateLimit({
   windowMs: 60_000,
   max: 120,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "Too many requests — please slow down." },
 });
@@ -191,6 +200,7 @@ const authLimiter = rateLimit({
   windowMs: 15 * 60_000,
   max: 10,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "Too many login attempts — please try again in 15 minutes." },
 });
@@ -200,6 +210,7 @@ const aiLimiter = rateLimit({
   windowMs: 10 * 60_000,
   max: 30,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "AI rate limit reached — please wait a few minutes." },
 });
@@ -210,6 +221,7 @@ const submitLimiter = rateLimit({
   windowMs: 10 * 60_000,
   max: 10,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "Too many submissions — please slow down." },
 });
@@ -220,6 +232,7 @@ const crawlLimiter = rateLimit({
   windowMs: 60_000,
   max: Number(process.env.CRAWL_LIMIT_PER_MIN ?? 60),
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: "Too many requests — please slow down.",
 });
@@ -2336,6 +2349,7 @@ app.get("/api/admin/egress-stats", adminMiddleware, async (_req, res) => {
   const statusCounts = await getRuntimeQuoteStatusCounts();
   res.json({
     ...getEgressMetrics(),
+    freeTierUsage: getUsage(),
     quoteStatusCounts: statusCounts,
     verificationGuide: "See EGRESS-VERIFICATION.md",
   });
@@ -3838,6 +3852,7 @@ async function startServer() {
     await ensureAdmin();
     // Load the admin-set AI provider/keys (overrides env defaults).
     await loadAIConfig();
+    startUsageMonitor(ADMIN_EMAIL);
   } catch (err: any) {
     if (IS_PROD) throw err;
     console.warn(`[db] Unavailable — starting in DB-less dev mode. DB-backed routes will fail. (${err?.message})`);
