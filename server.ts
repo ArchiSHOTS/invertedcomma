@@ -102,6 +102,7 @@ import {
   type QuotesQueryParams,
 } from "./published-snapshot.ts";
 import { getEgressMetrics, recordEndpointDbRead } from "./egress-metrics.ts";
+import { purgeQuotes, quoteCacheTag } from "./cdn-purge.ts";
 
 const app = express();
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
@@ -212,6 +213,17 @@ const submitLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: "Too many submissions — please slow down." },
 });
+
+// Public pages and preview images: generous for people, but stops one crawler
+// IP from walking all ~7.7k quotes (and their images) in minutes.
+const crawlLimiter = rateLimit({
+  windowMs: 60_000,
+  max: Number(process.env.CRAWL_LIMIT_PER_MIN ?? 60),
+  standardHeaders: "draft-7",
+  legacyHeaders: false,
+  message: "Too many requests — please slow down.",
+});
+app.use(["/q/", "/author/", "/tag/", "/api/og/"], crawlLimiter);
 
 // Rate-limit only the API — never throttle static asset delivery.
 app.use("/api", generalLimiter);
@@ -2544,6 +2556,9 @@ app.get("/api/admin/social-content/:quoteId", adminMiddleware, async (req, res) 
 app.post("/api/admin/social-content/:quoteId", adminMiddleware, validate(SocialContentSchema), async (req: any, res) => {
   const { context, authorLine, authorBio, counterpoint } = req.validated as z.infer<typeof SocialContentSchema>;
   const row = await upsertSocialContent(req.params.quoteId, { context, authorLine, authorBio, counterpoint });
+  // Cards 2–4 are drawn from this bundle — drop the CDN's old copies.
+  const q: any = await resolvePublishedQuote(req.params.quoteId).catch(() => null);
+  if (q?.slug) purgeQuotes([q.slug]);
   res.status(201).json({ item: row });
 });
 
@@ -3180,7 +3195,23 @@ app.get("/api/anatomies/ids", async (_req, res) => {
 const OG_W = 1200; const OG_H = 630;
 const OG_BG_DARK = "#0F1F10"; const OG_BG_CREAM = "#FBF9F6";
 const OG_GREEN = "#3D5A3E"; const OG_ACCENT = "#7FAF82"; const OG_STONE = "#9A948C";
-const ogCache = new Map<string, Buffer>();
+// Bounded LRU. It used to be an unbounded Map: a bot walking every quote's
+// preview image (7.7k × ~55 KB ≈ 420 MB) could push a 512 MB instance into OOM.
+// The CDN is the real cache now; this only absorbs bursts between edge misses.
+const OG_CACHE_MAX = Number(process.env.OG_CACHE_MAX ?? 200);
+class LruBuffers extends Map<string, Buffer> {
+  get(k: string) {
+    const v = super.get(k);
+    if (v !== undefined) { super.delete(k); super.set(k, v); }
+    return v;
+  }
+  set(k: string, v: Buffer) {
+    super.delete(k); super.set(k, v);
+    while (this.size > OG_CACHE_MAX) this.delete(this.keys().next().value as string);
+    return this;
+  }
+}
+const ogCache = new LruBuffers();
 
 function ogWrap(ctx: any, text: string, maxW: number): string[] {
   const words = text.split(" "); const lines: string[] = []; let line = "";
@@ -3245,18 +3276,23 @@ function escapeHtml(str: string): string {
 // noindex. Enumerating every user handle in a machine-readable file is a
 // privacy call that shouldn't be made by default.
 
-// Well under the 50,000-URL spec limit, leaving headroom for further imports.
-const SITEMAP_CHUNK = 25_000;
+// Small files (~5k URLs, ~100 KB gzip) so a crawler re-checking one doesn't
+// pull the whole catalogue. File names stay /sitemap-quotes-<n>.xml.
+const SITEMAP_CHUNK = 5_000;
 const SITEMAP_CACHE_TTL_MS = 3_600_000;
 
 const STATIC_SITEMAP_PATHS = ["/", "/explore", "/about", "/terms", "/privacy"];
 
 let sitemapCache: { xml: Map<string, string>; expiresAt: number } | null = null;
 
-function urlSet(locs: string[]): string {
+type SitemapEntry = string | { loc: string; lastmod?: string };
+function urlSet(entries: SitemapEntry[]): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
-    locs.map(l => `  <url><loc>${escapeHtml(l)}</loc></url>`).join("\n") +
+    entries.map(e => {
+      const { loc, lastmod } = typeof e === "string" ? { loc: e, lastmod: undefined } : e;
+      return `  <url><loc>${escapeHtml(loc)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`;
+    }).join("\n") +
     `\n</urlset>\n`;
 }
 
@@ -3273,12 +3309,12 @@ async function buildSitemaps(): Promise<Map<string, string>> {
 
   files.set("/sitemap-pages.xml", urlSet(STATIC_SITEMAP_PATHS.map(p => `${SITE_URL}${p}`)));
 
-  const quoteChunks: string[][] = [];
+  const quoteChunks: SitemapEntry[][] = [];
+  const chunkLastmod: string[] = [];
   for (let i = 0; i < quotes.length; i += SITEMAP_CHUNK) {
-    quoteChunks.push(
-      quotes.slice(i, i + SITEMAP_CHUNK)
-        .map(q => `${SITE_URL}/q/${encodeURIComponent(q.slug)}`)
-    );
+    const slice = quotes.slice(i, i + SITEMAP_CHUNK);
+    quoteChunks.push(slice.map((q: any) => ({ loc: `${SITE_URL}/q/${encodeURIComponent(q.slug)}`, lastmod: q.createdAt })));
+    chunkLastmod.push(slice.reduce((m: string, q: any) => (q.createdAt && q.createdAt > m ? q.createdAt : m), ""));
   }
   // Always emit at least one quotes file so the index never points at nothing.
   if (!quoteChunks.length) quoteChunks.push([]);
@@ -3298,7 +3334,11 @@ async function buildSitemaps(): Promise<Map<string, string>> {
   files.set("/sitemap.xml",
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
-    childPaths.map(p => `  <sitemap><loc>${escapeHtml(SITE_URL + p)}</loc></sitemap>`).join("\n") +
+    childPaths.map(p => {
+      const m = /^\/sitemap-quotes-(\d+)\.xml$/.exec(p);
+      const lm = m ? chunkLastmod[Number(m[1])] : "";
+      return `  <sitemap><loc>${escapeHtml(SITE_URL + p)}</loc>${lm ? `<lastmod>${lm}</lastmod>` : ""}</sitemap>`;
+    }).join("\n") +
     `\n</sitemapindex>\n`
   );
 
@@ -3312,7 +3352,7 @@ app.get(/^\/sitemap(?:-[a-z]+(?:-\d+)?)?\.xml$/, async (req, res) => {
     const xml = files.get(req.path);
     if (!xml) return res.status(404).type("text/plain").send("Not found");
     res.type("application/xml");
-    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=86400");
     res.send(xml);
   } catch (e: any) {
     console.error("[sitemap] build failed:", e?.message);
@@ -3320,10 +3360,29 @@ app.get(/^\/sitemap(?:-[a-z]+(?:-\d+)?)?\.xml$/, async (req, res) => {
   }
 });
 
+// Allowed (owner's call), but asked to crawl slowly.
+const AI_CRAWLERS = [
+  "GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-Web", "anthropic-ai",
+  "CCBot", "Google-Extended", "Applebot-Extended", "PerplexityBot", "Bytespider",
+  "Amazonbot", "meta-externalagent", "FacebookBot", "cohere-ai", "Diffbot",
+  "ImagesiftBot", "Omgilibot", "Timpibot", "YouBot",
+];
+
 app.get("/robots.txt", (_req, res) => {
   res.type("text/plain");
   res.setHeader("Cache-Control", "public, max-age=86400");
   res.send([
+    "# AI crawlers are welcome, but slowly: bursts of ~120 MB/hour exhausted",
+    "# the free hosting bandwidth in Dec 2026. (Not all bots honour Crawl-delay;",
+    "# the CDN cache and a per-IP rate limit back this up.)",
+    ...AI_CRAWLERS.map((ua) => `User-agent: ${ua}`),
+    "Crawl-delay: 10",
+    "Allow: /",
+    "Disallow: /control",
+    "Disallow: /me",
+    "Disallow: /api/",
+    "Allow: /api/og/",
+    "",
     "User-agent: *",
     "Allow: /",
     "",
@@ -3389,11 +3448,17 @@ function injectMetaTags(html: string, meta: MetaTags): string {
 // meta tags baked in server-side, for /q/:slug, /author/:slug and /tag/:tag.
 // Must be registered before the SPA's catch-all (express.static fallback /
 // vite's "spa" middleware) so they take priority for these paths.
+// Public HTML is the same shell for everyone (personalisation happens client-
+// side), so a CDN may keep it for a day. Purged per quote via Cache-Tag.
+const PUBLIC_HTML_CACHE = "public, max-age=300, s-maxage=86400, stale-while-revalidate=604800";
+
 function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>) {
   app.get("/q/:slug", async (req, res, next) => {
     try {
       const quote = await resolvePublishedQuote(req.params.slug);
       if (!quote) return next();
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
+      res.setHeader("Cache-Tag", quoteCacheTag(quote.slug));
       const shortText = quote.text.length > 120 ? quote.text.slice(0, 118) + "…" : quote.text;
       const html = await renderShell(req.originalUrl);
       res.send(injectMetaTags(html, {
@@ -3408,6 +3473,7 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
 
   app.get("/author/:slug", async (req, res, next) => {
     try {
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
       const slug   = req.params.slug;
       const author = await getAuthorBySlug(slug);
       const all    = await getPublishedSnapshot();
@@ -3427,6 +3493,7 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
 
   app.get("/tag/:tag", async (req, res, next) => {
     try {
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
       const tag = decodeURIComponent(req.params.tag);
       const html = await renderShell(req.originalUrl);
       res.send(injectMetaTags(html, {
@@ -3590,23 +3657,30 @@ function buildDefaultOg(): Buffer {
   return canvas.toBuffer("image/png");
 }
 
-function sendOg(res: any, buf: Buffer, cacheKey: string) {
+// Browsers keep an image for a day; the CDN (s-maxage) keeps it for a year and
+// is purged by Cache-Tag when the quote changes (see cdn-purge.ts), so each
+// card is rendered roughly once instead of on every crawler hit.
+const OG_CACHE_CONTROL = "public, max-age=86400, s-maxage=31536000, stale-while-revalidate=86400";
+function sendPng(res: any, buf: Buffer, cacheTag?: string) {
+  res.setHeader("Content-Type", "image/png");
+  res.setHeader("Cache-Control", OG_CACHE_CONTROL);
+  if (cacheTag) res.setHeader("Cache-Tag", cacheTag);
+  res.send(buf);
+}
+function sendOg(res: any, buf: Buffer, cacheKey: string, cacheTag?: string) {
   if (!buf.length) return res.status(404).json({ error: "Canvas not available" });
   ogCache.set(cacheKey, buf);
-  res.setHeader("Content-Type", "image/png");
-  res.setHeader("Cache-Control", "public, max-age=86400, stale-while-revalidate=3600");
-  res.send(buf);
+  sendPng(res, buf, cacheTag);
 }
 
 app.get("/api/og/quote/:slug", async (req, res) => {
   const cacheKey = `quote:${req.params.slug}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const tag = quoteCacheTag(req.params.slug);
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit, tag);
   const quote = await resolvePublishedQuote(req.params.slug);
   if (!quote) return res.status(404).json({ error: "Quote not found" });
-  try { sendOg(res, await buildQuoteCardPng(quote, "og", "green"), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
+  try { sendOg(res, await buildQuoteCardPng(quote, "og", "green"), cacheKey, tag); } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 // Square / story / portrait social cards, e.g.
@@ -3635,12 +3709,11 @@ app.get("/api/og/card/:slug", async (req, res) => {
     }
   }
   const cacheKey = `card:${req.params.slug}:${card}:${format}:${theme}:${bundle?.updated_at || ""}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const tag = quoteCacheTag(quote.slug);
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit, tag);
   try {
-    if (card === "quote") return sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey);
+    if (card === "quote") return sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey, tag);
     let content: TextCardContent | null = null;
     if (card === "context") {
       const ctx = (bundle?.context || quote.context || "").trim();
@@ -3652,27 +3725,23 @@ app.get("/api/og/card/:slug", async (req, res) => {
       if (cp) content = { kicker: "COUNTERPOINT", body: cp, bodyStyle: "serif", bodyItalic: true };
     }
     if (!content) return res.status(404).json({ error: `This quote has no ${card} text yet.` });
-    sendOg(res, await buildTextCardPng(content, format, theme), cacheKey);
+    sendOg(res, await buildTextCardPng(content, format, theme), cacheKey, tag);
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/og/tag/:tag", (req, res) => {
   const tag = decodeURIComponent(req.params.tag);
   const cacheKey = `tag:${tag}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit);
   try { sendOg(res, buildTagOg(tag), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/og/author/:slug", async (req, res) => {
   const slug     = req.params.slug;
   const cacheKey = `author:${slug}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit);
   const author = await getAuthorBySlug(slug);
   const all    = await getPublishedSnapshot();
   const quoteCount = all.filter((q) =>
@@ -3686,10 +3755,8 @@ app.get("/api/og/author/:slug", async (req, res) => {
 
 app.get("/api/og/default", (_req, res) => {
   const cacheKey = "default";
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=604800");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit);
   try { sendOg(res, buildDefaultOg(), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
@@ -3820,6 +3887,7 @@ async function startServer() {
   app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
     const status  = err.status || err.statusCode || 500;
     const message = IS_PROD ? "Internal server error" : (err.message || "Unknown error");
+    res.setHeader("Cache-Control", "no-store"); // never let a CDN keep an error
     console.error(`[error] ${req.method} ${req.path} →`, err.message);
     res.status(status).json({ error: message });
   });

@@ -35,6 +35,8 @@ function normalizeDbRow(r) {
     likes: r.likes ?? 0,
     bookmarks: r.bookmarks ?? 0,
     status: r.status ?? "published",
+    // Day precision is all the sitemap's <lastmod> needs.
+    createdAt: r.created_at ? new Date(r.created_at).toISOString().slice(0, 10) : undefined,
   };
 }
 
