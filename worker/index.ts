@@ -59,13 +59,37 @@ startWorkerApp((path) => {
 
 const handler = httpServerHandler({ port: 3000 }) as { fetch(req: Request, env: Env, ctx: ExecutionContext): Promise<Response> };
 
+// ── Edge cache in front of Express ───────────────────────────────────────────
+// Public pages, API lists and images are answered from Cloudflare's cache when
+// possible, so repeat visits and crawler bursts cost almost no Worker CPU. Only
+// anonymous GETs on these paths, and only responses the app marks public.
+// (The Cache API is a no-op on *.workers.dev; it works on the real domain.)
+const CACHEABLE = /^\/(q|author|tag)\/|^\/api\/(og\/|quotes(\?|\/|$)|tags$|authors$|author\/)/;
+function cacheable(req: Request): boolean {
+  if (req.method !== "GET" || req.headers.has("Authorization") || req.headers.has("Cookie")) return false;
+  const u = new URL(req.url);
+  return CACHEABLE.test(u.pathname + (u.search ? "?" : ""));
+}
+function storable(res: Response): boolean {
+  const cc = res.headers.get("Cache-Control") || "";
+  return res.status === 200 && /public/.test(cc) && /(s-)?max-age=[1-9]/.test(cc) && !/no-store|private/.test(cc) && !res.headers.has("Set-Cookie");
+}
+const edgeCache = () => (globalThis as any).caches?.default as Cache | undefined;
+
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     assets ??= env.ASSETS;
-    return runWithRequestPool(async () => {
+    const useCache = cacheable(request) && !!edgeCache();
+    if (useCache) {
+      const hit = await edgeCache()!.match(request);
+      if (hit) return hit;
+    }
+    const res = await runWithRequestPool(async () => {
       await ensureWorkerInit();
       return handler.fetch(request, env, ctx);
     }, env.HYPERDRIVE?.connectionString);
+    if (useCache && storable(res)) ctx.waitUntil(edgeCache()!.put(request, res.clone()));
+    return res;
   },
 
   // Cron Trigger (wrangler.jsonc → triggers.crons): one AI batch item per tick.

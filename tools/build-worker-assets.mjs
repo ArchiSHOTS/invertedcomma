@@ -20,12 +20,17 @@ for (const name of fs.readdirSync(src)) {
 }
 fs.copyFileSync(path.join(src, "index.html"), path.join(out, "shell.html"));
 if (keepOg) fs.renameSync(ogTmp, path.join(out, "og"));
+// Pre-rendered sitemaps (tools/render-og-assets.mjs) → site root.
+const sitemaps = path.resolve("dist-worker/sitemaps");
+if (fs.existsSync(sitemaps)) for (const f of fs.readdirSync(sitemaps)) fs.copyFileSync(path.join(sitemaps, f), path.join(out, f));
 
 fs.writeFileSync(path.join(out, "_headers"), [
   "/assets/*",
   "  Cache-Control: public, max-age=31536000, immutable",
   "/og/*",
   "  Cache-Control: public, max-age=86400, s-maxage=31536000",
+  "/sitemap*",
+  "  Cache-Control: public, max-age=3600",
   "/shell.html",
   "  Cache-Control: no-store",
   "",

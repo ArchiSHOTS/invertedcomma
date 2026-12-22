@@ -93,6 +93,18 @@ async function main() {
     const authorSlugs = pages.filter((p) => p.startsWith("/author/")).map((p) => decodeURIComponent(p.slice(8)));
     const tags = pages.filter((p) => p.startsWith("/tag/")).map((p) => decodeURIComponent(p.slice(5)));
 
+    // Sitemaps as static files too: served without running the Worker at all.
+    // They live in dist-worker/sitemaps and are copied in by build-worker-assets.
+    const SITEMAP_DIR = path.resolve("dist-worker/sitemaps");
+    fs.rmSync(SITEMAP_DIR, { recursive: true, force: true });
+    fs.mkdirSync(SITEMAP_DIR, { recursive: true });
+    for (const p of ["/sitemap.xml", ...index]) {
+      const r = await fetch(BASE + p);
+      if (r.ok) { fs.writeFileSync(path.join(SITEMAP_DIR, path.basename(p)), await r.text()); files++; }
+      else console.warn(`[og] sitemap ${p} → ${r.status}`);
+    }
+    console.log(`[og] sitemaps: ${1 + index.length}`);
+
     await save("/api/og/default", ogAssetPath("default")); files++;
 
     let rendered = 0, skipped = 0;

@@ -192,6 +192,10 @@ function readJson(filePath: string): any | null {
 let embeddedPayload: any | null = null;
 export function setEmbeddedSnapshot(payload: any) {
   embeddedPayload = payload;
+  // Build the lookup maps now, at isolate startup (1 s budget), instead of on
+  // the first request (10 ms budget).
+  snapshot = null;
+  loadFromDisk();
 }
 
 function loadFromDisk(): boolean {
@@ -214,7 +218,8 @@ function loadFromDisk(): boolean {
       source: "disk",
       partial: payload.partial === true,
     };
-    recordSnapshotDiskLoad(quotes.length, approxJsonBytes(payload));
+    // Skip the size estimate for the bundled snapshot: it would re-stringify MBs at startup.
+    recordSnapshotDiskLoad(quotes.length, embeddedPayload ? 0 : approxJsonBytes(payload));
     console.log(
       `[snapshot] loaded ${quotes.length} quotes from disk (${paths.gz})` +
       (snapshot.partial ? " — PARTIAL (seed-only), will self-heal from Neon" : "")
