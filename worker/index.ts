@@ -79,10 +79,20 @@ const edgeCache = () => (globalThis as any).caches?.default as Cache | undefined
 export default {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
     assets ??= env.ASSETS;
+    // One canonical host: the bare domain redirects to www (SITE_URL).
+    const url = new URL(request.url);
+    if (url.hostname === "invertedcomma.com") {
+      url.hostname = "www.invertedcomma.com";
+      return Response.redirect(url.toString(), 301);
+    }
     const useCache = cacheable(request) && !!edgeCache();
     if (useCache) {
       const hit = await edgeCache()!.match(request);
-      if (hit) return hit;
+      if (hit) {
+        const r = new Response(hit.body, hit);
+        r.headers.set("X-Edge-Cache", "HIT");
+        return r;
+      }
     }
     const res = await runWithRequestPool(async () => {
       await ensureWorkerInit();

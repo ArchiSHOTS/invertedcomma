@@ -185,6 +185,25 @@ jobs:
           echo "$code login from another origin (expect 403)"; [ "$code" = "403" ] || fail=1
           exit $fail
 
+      # The live site, after the deploy (and after the cache purge below on the
+      # next run). Checks the apex redirect and that the edge cache answers.
+      - name: Smoke test (live domain)
+        run: |
+          P=https://www.invertedcomma.com
+          fail=0
+          for p in /api/health / /control /sitemap.xml /robots.txt "/api/quotes?limit=1" /api/og/default; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$P$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
+          done
+          slug=$(curl -s "$P/api/quotes?limit=1" | python3 -c 'import sys,json; q=json.load(sys.stdin)["quotes"]; print(q[0]["slug"] if q else "")')
+          for p in "/q/$slug" "/api/og/quote/$slug"; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$P$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
+          done
+          loc=$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "https://invertedcomma.com/q/$slug"); echo "apex → $loc"
+          case "$loc" in "301 https://www.invertedcomma.com/q/$slug") ;; *) fail=1;; esac
+          curl -s -o /dev/null "$P/q/$slug"; sleep 2
+          echo "edge cache on repeat: $(curl -s -D - -o /dev/null "$P/q/$slug" | grep -i '^x-edge-cache' | tr -d '\r' || echo MISS)"
+          exit $fail
+
       # New snapshot and images went out with this deploy; drop the old ones from
       # the edge (pages, API lists and images are edge-cached by the Worker).
       - name: Purge cached images
