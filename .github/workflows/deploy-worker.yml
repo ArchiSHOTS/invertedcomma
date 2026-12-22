@@ -1,0 +1,137 @@
+# Builds and deploys invertedcomma.com to Cloudflare Workers (free plan).
+#
+# Runs on: a push to the Worker branch, a manual run, a nightly refresh, and
+# "content-changed" (sent by the Worker after an admin edits quotes, so the
+# bundled snapshot and pre-rendered images catch up within a few minutes).
+#
+# Build steps that need Node + the native canvas module (snapshot export,
+# DB migrations, OG image rendering) run here, not on Cloudflare.
+#
+# Repository secrets used:
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID       — deploy
+#   DATABASE_URL                                      — build + Worker
+#   JWT_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD           — Worker
+#   optional: GEMINI_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, RESEND_API_KEY,
+#     EMAIL_FROM, GOOGLE_CLIENT_ID, TURNSTILE_SECRET_KEY, CLOUDFLARE_ZONE_ID,
+#     CLOUDFLARE_PURGE_TOKEN, GITHUB_DISPATCH_TOKEN
+name: Deploy to Cloudflare Workers
+
+on:
+  push:
+    branches: [claude/project-thread-jbc8lw]
+  workflow_dispatch:
+  repository_dispatch:
+    types: [content-changed]
+  schedule:
+    - cron: "30 21 * * *" # 03:00 IST — picks up like/bookmark counts and author totals
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      NODE_ENV: production
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # Keep rendered images between runs so only changed quotes are redrawn.
+      - name: Restore rendered OG images
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist-worker/assets/og
+            dist-worker/og-manifest.json
+          key: og-${{ github.run_id }}
+          restore-keys: og-
+
+      # Vite build + Node server bundle + snapshot export, then start the Node
+      # server (applies DB migrations) to render every OG image.
+      - name: Build
+        run: npm run build:worker
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+
+      - name: Deploy
+        id: deploy
+        uses: cloudflare/wrangler-action@v3
+        with:
+          apiToken: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          secrets: |
+            DATABASE_URL
+            JWT_SECRET
+            ADMIN_EMAIL
+            ADMIN_PASSWORD
+            GEMINI_API_KEY
+            OPENAI_API_KEY
+            GROQ_API_KEY
+            RESEND_API_KEY
+            EMAIL_FROM
+            GOOGLE_CLIENT_ID
+            TURNSTILE_SECRET_KEY
+            CLOUDFLARE_ZONE_ID
+            CLOUDFLARE_API_TOKEN
+            GITHUB_DISPATCH_TOKEN
+        env:
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}
+          CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          # The app's cache-purge token (Zone → Cache Purge). Kept separate from
+          # the deploy token above.
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PURGE_TOKEN }}
+          GITHUB_DISPATCH_TOKEN: ${{ secrets.GITHUB_DISPATCH_TOKEN }}
+
+      # Quick check that the main routes answer on the deployed Worker.
+      - name: Smoke test
+        env:
+          URL: ${{ steps.deploy.outputs.deployment-url }}
+        run: |
+          [ -n "$URL" ] || { echo "No deployment URL reported"; exit 0; }
+          echo "Deployed to $URL"
+          sleep 5
+          fail=0
+          for p in /api/health / /control /sitemap.xml /robots.txt "/api/quotes?limit=1" /api/og/default; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$URL$p")
+            echo "$code $p"; [ "$code" = "200" ] || fail=1
+          done
+          slug=$(curl -s "$URL/api/quotes?limit=1" | python3 -c 'import sys,json; q=json.load(sys.stdin)["quotes"]; print(q[0]["slug"] if q else "")')
+          if [ -n "$slug" ]; then
+            for p in "/q/$slug" "/api/og/quote/$slug" "/api/og/card/$slug?format=square&theme=green"; do
+              code=$(curl -s -o /dev/null -w "%{http_code}" "$URL$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
+            done
+          fi
+          exit $fail
+
+      # New images went out with this deploy; drop the old ones from the edge.
+      - name: Purge cached images
+        if: env.ZONE != '' && env.PURGE != ''
+        env:
+          ZONE: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          PURGE: ${{ secrets.CLOUDFLARE_PURGE_TOKEN }}
+        run: |
+          curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE/purge_cache" \
+            -H "Authorization: Bearer $PURGE" -H "Content-Type: application/json" \
+            --data '{"prefixes":["www.invertedcomma.com/api/og/","www.invertedcomma.com/sitemap"]}'

@@ -186,9 +186,18 @@ function readJson(filePath: string): any | null {
   }
 }
 
+// Workers have no disk: the worker entry hands over the build-time snapshot,
+// bundled into the script and decoded once when the isolate starts (startup
+// CPU, not the 10 ms per-request budget).
+let embeddedPayload: any | null = null;
+export function setEmbeddedSnapshot(payload: any) {
+  embeddedPayload = payload;
+}
+
 function loadFromDisk(): boolean {
-  for (const paths of snapshotPaths()) {
-    const payload =
+  const sources = embeddedPayload ? [{ gz: "(bundled)", json: "", tags: "" }] : snapshotPaths();
+  for (const paths of sources) {
+    const payload = embeddedPayload ??
       readGzJson(paths.gz) ??
       readJson(paths.json);
     if (!payload?.quotes) continue;
@@ -372,8 +381,18 @@ export async function rebuildPublishedSnapshotFromDb(): Promise<number> {
   return quotes.length;
 }
 
+// Workers: re-reading the whole catalogue from Neon would blow the 10 ms CPU
+// budget, so instead the worker entry sets a hook that asks GitHub Actions to
+// rebuild and redeploy (fresh snapshot + images). Until then, new quotes are
+// still served: resolvePublishedQuote() falls back to a per-slug Neon read.
+let contentChangedHook: (() => void) | null = null;
+export function setContentChangedHook(fn: () => void) {
+  contentChangedHook = fn;
+}
+
 /** Debounced rebuild after admin writes — one Neon read per burst. */
 export function scheduleSnapshotRebuild() {
+  if (contentChangedHook) { contentChangedHook(); return; }
   if (rebuildTimer) clearTimeout(rebuildTimer);
   rebuildTimer = setTimeout(() => {
     rebuildTimer = null;

@@ -13,6 +13,7 @@ let createCanvas: any = null;
 let loadImage: any = null;
 let GlobalFonts: any = null;
 try {
+  if (typeof navigator !== "undefined" && (navigator as any).userAgent === "Cloudflare-Workers") throw new Error("no native canvas on Workers");
   const canvasMod = await import("@napi-rs/canvas");
   createCanvas  = canvasMod.createCanvas;
   loadImage     = canvasMod.loadImage;
@@ -34,7 +35,7 @@ try {
   }
   // logo.svg sets its wordmark in Avenir; Nunito Sans is the closest open match.
   for (const fam of ["Avenir", "Avenir-Roman"]) reg("nunito-sans-latin-400-normal.woff2", fam);
-} catch { console.warn("[og] @napi-rs/canvas not available — OG images will 404"); }
+} catch { console.warn("[og] @napi-rs/canvas not available — OG images come from pre-rendered files"); }
 
 import {
   drawQuoteCard, drawTextCard, setCanvasFactory, setRenderScale, type TextCardContent,
@@ -43,22 +44,28 @@ import {
 } from "./src/lib/quoteCard";
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
-import { createServer as createViteServer } from "vite";
 import { getEnrichedQuotes, AVAILABLE_TAGS } from "./src/data/quotes.ts";
 import { DiscussionStore, Comment } from "./src/types.ts";
 
-// Auth: bcrypt + jwt
-let bcrypt: any = null;
+// Auth: PBKDF2 (Web Crypto) password hashes + jwt
+import { hashPassword, verifyPassword, needsRehash } from "./password.ts";
 let jwt: any = null;
-try { bcrypt = (await import("bcrypt")).default; } catch { console.warn("[auth] bcrypt not installed — run: npm install bcrypt @types/bcrypt"); }
 try { jwt = (await import("jsonwebtoken")).default; } catch { console.warn("[auth] jsonwebtoken not installed — run: npm install jsonwebtoken @types/jsonwebtoken"); }
 
-// Google OAuth — server-side ID token verification
-let googleClient: any = null;
-try {
-  const { OAuth2Client } = await import("google-auth-library");
-  googleClient = new OAuth2Client();
-} catch { console.warn("[auth] google-auth-library not installed — Google sign-in disabled"); }
+// Google OAuth — server-side ID token verification against Google's public keys
+// (jose works on Node and on Cloudflare Workers; google-auth-library does not).
+import { createRemoteJWKSet, jwtVerify } from "jose";
+const GOOGLE_JWKS = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
+async function verifyGoogleIdToken(idToken: string, audience: string): Promise<any> {
+  const { payload } = await jwtVerify(idToken, GOOGLE_JWKS, {
+    audience,
+    issuer: ["https://accounts.google.com", "accounts.google.com"],
+  });
+  return payload;
+}
+
+/** True inside a Cloudflare Worker (workerd), false on Node. */
+export const IS_WORKER = typeof navigator !== "undefined" && (navigator as any).userAgent === "Cloudflare-Workers";
 
 dotenv.config();
 
@@ -103,6 +110,7 @@ import {
 } from "./published-snapshot.ts";
 import { getEgressMetrics, recordEndpointDbRead } from "./egress-metrics.ts";
 import { purgeQuotes, quoteCacheTag } from "./cdn-purge.ts";
+import { ogAssetPath } from "./og-asset-path.ts";
 import { usageCounter, startUsageMonitor, getUsage } from "./usage-monitor.ts";
 
 const app = express();
@@ -117,7 +125,9 @@ app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS ?? 1));
 // the single biggest lever on Neon egress short of paginating /api/quotes.
 // Counts bytes actually sent (post-compression) for the free-tier usage alarm.
 app.use(usageCounter());
-app.use(compression());
+// On Workers, Cloudflare compresses at the edge; doing it here would only burn
+// the 10 ms CPU budget.
+if (!IS_WORKER) app.use(compression());
 
 // ── Security: HTTP headers ────────────────────────────────────────────────────
 app.use(helmet({
@@ -186,7 +196,40 @@ app.use("/api", (err: any, req: express.Request, res: express.Response, next: ex
 const clientKey = (req: express.Request) =>
   ipKeyGenerator(String(req.headers["cf-connecting-ip"] || req.ip || ""));
 // Generic: 120 req / minute per IP
+// express-rate-limit's MemoryStore starts a timer when created, which Workers
+// forbid outside a request. This store does the same counting without timers.
+// (Per isolate only; Cloudflare's own rate-limit rule is the real guard there.)
+class TimerlessMemoryStore {
+  localKeys = true;
+  private windowMs = 60_000;
+  private hits = new Map<string, { count: number; resetTime: Date }>();
+  init(options: { windowMs: number }) { this.windowMs = options.windowMs; }
+  private entry(key: string) {
+    const now = Date.now();
+    let e = this.hits.get(key);
+    if (!e || e.resetTime.getTime() <= now) {
+      if (this.hits.size > 10_000) {
+        for (const [k, v] of this.hits) if (v.resetTime.getTime() <= now) this.hits.delete(k);
+      }
+      e = { count: 0, resetTime: new Date(now + this.windowMs) };
+      this.hits.set(key, e);
+    }
+    return e;
+  }
+  async get(key: string) { const e = this.hits.get(key); return e ? { totalHits: e.count, resetTime: e.resetTime } : undefined; }
+  async increment(key: string) { const e = this.entry(key); e.count++; return { totalHits: e.count, resetTime: e.resetTime }; }
+  async decrement(key: string) { const e = this.hits.get(key); if (e && e.count > 0) e.count--; }
+  async resetKey(key: string) { this.hits.delete(key); }
+  async resetAll() { this.hits.clear(); }
+}
+// RATE_LIMITS_OFF=1 is only for the local OG pre-render run (tools/render-og-assets.mjs).
+const limiterStore = () => ({
+  ...(IS_WORKER ? { store: new TimerlessMemoryStore() } : {}),
+  ...(process.env.RATE_LIMITS_OFF === "1" ? { skip: () => true } : {}),
+});
+
 const generalLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 60_000,
   max: 120,
   standardHeaders: "draft-7",
@@ -197,6 +240,7 @@ const generalLimiter = rateLimit({
 
 // Auth routes: 10 attempts / 15 minutes per IP (brute-force protection)
 const authLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 15 * 60_000,
   max: 10,
   standardHeaders: "draft-7",
@@ -207,6 +251,7 @@ const authLimiter = rateLimit({
 
 // AI routes: expensive, limit to 30 / 10 minutes per IP
 const aiLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 10 * 60_000,
   max: 30,
   standardHeaders: "draft-7",
@@ -218,6 +263,7 @@ const aiLimiter = rateLimit({
 // Public quote submissions: IP-level guard layered on top of the per-user
 // daily cap enforced in the route handler itself.
 const submitLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 10 * 60_000,
   max: 10,
   standardHeaders: "draft-7",
@@ -229,6 +275,7 @@ const submitLimiter = rateLimit({
 // Public pages and preview images: generous for people, but stops one crawler
 // IP from walking all ~7.7k quotes (and their images) in minutes.
 const crawlLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 60_000,
   max: Number(process.env.CRAWL_LIMIT_PER_MIN ?? 60),
   standardHeaders: "draft-7",
@@ -688,7 +735,6 @@ function aiError(err: any): { status: number; message: string } {
 
 // ── Auth constants ────────────────────────────────────────────────────────────
 const JWT_SECRET = process.env.JWT_SECRET || "ic-dev-secret-change-in-production";
-const SALT_ROUNDS = 10;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 
 // ── Cloudflare Turnstile (bot/spam protection) ────────────────────────────────
@@ -1286,7 +1332,7 @@ app.get("/api/health", (_req, res) => {
 // ── Auth endpoints ────────────────────────────────────────────────────────────
 
 app.post("/api/auth/register", validate(RegisterSchema), async (req: any, res) => {
-  if (!bcrypt || !jwt) return res.status(503).json({ error: "Auth packages not installed." });
+  if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
   const { displayName, email, password, interests, turnstileToken } = req.validated as z.infer<typeof RegisterSchema>;
 
   if (!(await verifyTurnstile(turnstileToken, req.ip))) {
@@ -1298,7 +1344,7 @@ app.post("/api/auth/register", validate(RegisterSchema), async (req: any, res) =
 
   const id           = "user_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
   const handle       = generateHandle(displayName, id);
-  const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
+  const passwordHash = await hashPassword(password);
   const avatar       = `https://ui-avatars.com/api/?name=${encodeURIComponent(displayName)}&background=3D5A3E&color=fff&size=100`;
 
   const newUser = await createUser({ id, email, passwordHash, displayName, handle, avatar, interests });
@@ -1309,14 +1355,19 @@ app.post("/api/auth/register", validate(RegisterSchema), async (req: any, res) =
 });
 
 app.post("/api/auth/login", validate(LoginSchema), async (req: any, res) => {
-  if (!bcrypt || !jwt) return res.status(503).json({ error: "Auth packages not installed." });
+  if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
   const { email, password } = req.validated as z.infer<typeof LoginSchema>;
 
   const user = await getUserByEmail(email);
   if (!user) return res.status(401).json({ error: "Invalid email or password" });
 
-  const match = await bcrypt.compare(password, user.passwordHash);
+  const match = await verifyPassword(password, user.passwordHash);
   if (!match) return res.status(401).json({ error: "Invalid email or password" });
+  // Upgrade old bcrypt hashes to PBKDF2 (bcrypt can't run on Workers' CPU budget).
+  if (needsRehash(user.passwordHash)) {
+    try { await updateUser(user.id, { passwordHash: await hashPassword(password) }); }
+    catch (e: any) { console.warn("[auth] rehash failed:", e?.message); }
+  }
 
   res.json({ token: signToken(user.id, user.tokenVersion), user: sanitiseUser(user) });
 });
@@ -1343,7 +1394,7 @@ app.post("/api/auth/forgot-password", validate(ForgotPasswordSchema), async (req
 // Change password for the logged-in user. Bumps token_version (invalidating
 // other sessions) and returns a fresh token so the current session stays valid.
 app.post("/api/auth/change-password", authMiddleware, validate(ChangePasswordSchema), async (req: any, res) => {
-  if (!bcrypt || !jwt) return res.status(503).json({ error: "Auth packages not installed." });
+  if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
   const { currentPassword, newPassword } = req.validated as z.infer<typeof ChangePasswordSchema>;
 
   const user = await getUserById(req.userId);
@@ -1353,11 +1404,11 @@ app.post("/api/auth/change-password", authMiddleware, validate(ChangePasswordSch
   // password without supplying a current one. Everyone else must verify it.
   const hasPassword = !!user.passwordHash;
   if (hasPassword) {
-    const match = await bcrypt.compare(currentPassword, user.passwordHash);
+    const match = await verifyPassword(currentPassword, user.passwordHash);
     if (!match) return res.status(401).json({ error: "Current password is incorrect" });
   }
 
-  const passwordHash = await bcrypt.hash(newPassword, SALT_ROUNDS);
+  const passwordHash = await hashPassword(newPassword);
   const nextVersion  = (user.tokenVersion ?? 0) + 1;
   await updateUser(user.id, { passwordHash, tokenVersion: nextVersion });
 
@@ -1393,7 +1444,7 @@ app.post("/api/auth/resend-verification", authMiddleware, async (req: any, res) 
 
 app.post("/api/auth/google", async (req, res) => {
   if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
-  if (!googleClient || !GOOGLE_CLIENT_ID) {
+  if (!GOOGLE_CLIENT_ID) {
     return res.status(503).json({ error: "Google sign-in is not configured on the server." });
   }
   const { credential } = req.body;
@@ -1402,11 +1453,7 @@ app.post("/api/auth/google", async (req, res) => {
   try {
     // Cryptographically verify the ID token: checks Google's signature, that the
     // token was issued for OUR client (audience), the issuer, and expiry.
-    const ticket = await googleClient.verifyIdToken({
-      idToken: credential,
-      audience: GOOGLE_CLIENT_ID,
-    });
-    const payload = ticket.getPayload();
+    const payload = await verifyGoogleIdToken(credential, GOOGLE_CLIENT_ID);
     if (!payload || !payload.email) {
       return res.status(400).json({ error: "Could not verify Google account" });
     }
@@ -1926,18 +1973,21 @@ function shouldCountView(ip: string, quoteId: string): boolean {
   const now = Date.now();
   const expiry = recentViews.get(key);
   if (expiry && expiry > now) return false;
+  if (IS_WORKER && recentViews.size > 5000) pruneRecentViews();
   recentViews.set(key, now + VIEW_DEDUP_WINDOW_MS);
   return true;
 }
 
 // Sweep expired keys so the map can't grow unbounded on a long-lived process.
 // unref() so this timer never keeps the process alive on shutdown.
-setInterval(() => {
+// Workers forbid timers outside a request; there the map is pruned lazily.
+function pruneRecentViews() {
   const now = Date.now();
   for (const [key, expiry] of recentViews) {
     if (expiry <= now) recentViews.delete(key);
   }
-}, 10 * 60_000).unref();
+}
+if (!IS_WORKER) setInterval(pruneRecentViews, 10 * 60_000).unref();
 
 app.get("/api/quotes/:slugOrId", async (req, res) => {
   const { slugOrId } = req.params;
@@ -2972,12 +3022,18 @@ async function runAIBatch(maxQuotes: number, { ignoreDailyBudget = false } = {})
   }
 }
 
-if (AI_BATCH_PER_DAY > 0) {
-  setInterval(() => {
-    runAIBatch(1)
-      .then((r: any) => { batchState.lastResult = JSON.stringify(r); if (r.done) console.log(`[ai-batch] generated ${r.done}`); })
-      .catch((e) => console.warn("[ai-batch] error:", e?.message));
-  }, AI_BATCH_TICK_MS).unref?.();
+/** One AI batch tick. Node runs it on a timer; Workers run it from a Cron Trigger. */
+export async function aiBatchTick() {
+  if (AI_BATCH_PER_DAY <= 0) return;
+  try {
+    const r: any = await runAIBatch(1);
+    batchState.lastResult = JSON.stringify(r);
+    if (r.done) console.log(`[ai-batch] generated ${r.done}`);
+  } catch (e: any) { console.warn("[ai-batch] error:", e?.message); }
+}
+
+if (AI_BATCH_PER_DAY > 0 && !IS_WORKER) {
+  setInterval(() => { aiBatchTick(); }, AI_BATCH_TICK_MS).unref?.();
 }
 
 // Status + manual run from the admin (or a scheduled ping).
@@ -3687,6 +3743,47 @@ function sendOg(res: any, buf: Buffer, cacheKey: string, cacheTag?: string) {
   sendPng(res, buf, cacheTag);
 }
 
+// ── Workers: serve pre-rendered PNGs ─────────────────────────────────────────
+// @napi-rs/canvas is native and can't run on Workers, and drawing a card would
+// blow the free plan's 10 ms CPU budget anyway. The deploy job renders every
+// image with the code below (on Node) into static files; here we just look
+// them up. Unknown images fall back to the default preview with a short TTL.
+let workerFetchAsset: ((path: string) => Promise<Response>) | null = null;
+if (IS_WORKER) {
+  app.get("/api/og/:kind/:id?", async (req, res, next) => {
+    if (createCanvas || !workerFetchAsset) return next();
+    const kind = req.params.kind;
+    const id = req.params.id;
+    let assetPath: string | null;
+    if (kind === "card") {
+      const format = String(req.query.format || "square");
+      const theme  = String(req.query.theme  || "green");
+      const card   = String(req.query.card   || "quote");
+      if (!(format in CARD_FORMATS) || !(theme in CARD_THEMES) || !["quote", "context", "author", "counterpoint"].includes(card)) return next();
+      assetPath = ogAssetPath("card", id, card, format, theme);
+    } else {
+      assetPath = ogAssetPath(kind, id);
+    }
+    if (!assetPath) return next();
+    const tag = kind === "quote" || kind === "card" ? quoteCacheTag(id!) : undefined;
+    let r = await workerFetchAsset(assetPath);
+    if (r.ok) {
+      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Cache-Control", OG_CACHE_CONTROL);
+      if (tag) res.setHeader("Cache-Tag", tag);
+      return res.send(Buffer.from(await r.arrayBuffer()));
+    }
+    // Not rendered yet (new quote since the last deploy, or a card combination
+    // that hasn't been requested before). Show the site preview for now.
+    r = await workerFetchAsset("/og/default.png");
+    if (!r.ok) return res.status(404).json({ error: "Image not rendered yet" });
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.setHeader("X-OG-Fallback", "1");
+    return res.send(Buffer.from(await r.arrayBuffer()));
+  });
+}
+
 app.get("/api/og/quote/:slug", async (req, res) => {
   const cacheKey = `quote:${req.params.slug}`;
   const tag = quoteCacheTag(req.params.slug);
@@ -3779,7 +3876,6 @@ app.get("/api/og/default", (_req, res) => {
 // Never resets an existing admin's password on a normal boot (so in-dashboard
 // password changes stick) — except when ADMIN_PASSWORD_RESET=true (break-glass).
 async function ensureAdmin() {
-  if (!bcrypt) return;
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
     console.warn("[auth] ADMIN_EMAIL / ADMIN_PASSWORD not set — skipping admin bootstrap.");
     return;
@@ -3790,7 +3886,7 @@ async function ensureAdmin() {
     const updates: any = {};
     if (existing.role !== "admin") updates.role = "admin";
     if (ADMIN_PASSWORD_RESET) {
-      updates.passwordHash = await bcrypt.hash(ADMIN_PASSWORD, SALT_ROUNDS);
+      updates.passwordHash = await hashPassword(ADMIN_PASSWORD);
       updates.tokenVersion = (existing.tokenVersion ?? 0) + 1;
     }
     if (Object.keys(updates).length) {
@@ -3802,7 +3898,7 @@ async function ensureAdmin() {
     return;
   }
 
-  const hash = await bcrypt.hash(ADMIN_PASSWORD, SALT_ROUNDS);
+  const hash = await hashPassword(ADMIN_PASSWORD);
 
   // Migrate the legacy seeded admin (admin@invertedcomma.com) if present.
   const legacy = await getUserByEmail(LEGACY_ADMIN_EMAIL);
@@ -3836,11 +3932,75 @@ async function ensureAdmin() {
 // Express 4 doesn't catch rejections from async route handlers, so a single
 // failed DB query would otherwise take the whole process down. Log loudly and
 // stay alive — one bad request must never kill the server for everyone.
-process.on("unhandledRejection", (reason: any) => {
-  console.error("[unhandledRejection]", reason?.message || reason);
-});
+if (!IS_WORKER) {
+  process.on("unhandledRejection", (reason: any) => {
+    console.error("[unhandledRejection]", reason?.message || reason);
+  });
+}
 
-// ── Server startup ────────────────────────────────────────────────────────────
+function registerShellCatchAll(renderShell: (url: string) => Promise<string>) {
+  app.get("*", async (req, res) => {
+    const html = await renderShell(req.originalUrl);
+    res.send(injectMetaTags(html, {
+      title: `${SITE_NAME_META} — Curated Quotes & Dialectics`,
+      url: `${SITE_URL}${req.path}`,
+    }));
+  });
+}
+
+function registerErrorHandler() {
+  // ── Global error handler — must be last ──────────────────────────────────
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status  = err.status || err.statusCode || 500;
+    const message = IS_PROD ? "Internal server error" : (err.message || "Unknown error");
+    res.setHeader("Cache-Control", "no-store"); // never let a CDN keep an error
+    console.error(`[error] ${req.method} ${req.path} →`, err.message);
+    res.status(status).json({ error: message });
+  });
+}
+
+// ── Cloudflare Workers startup ────────────────────────────────────────────────
+// No I/O is allowed outside a request on Workers, so DB setup happens lazily on
+// the first request each isolate serves. Migrations are NOT run here (they run
+// once per deploy from the build step: tools/migrate.mjs).
+let workerInitDone = false;
+let workerInitRunning = false;
+async function workerInit() {
+  if (workerInitDone || workerInitRunning) return;
+  workerInitRunning = true;
+  try {
+    await ensureAdmin();
+    await loadAIConfig();
+    workerInitDone = true;
+  } catch (e: any) {
+    console.error("[worker] init failed:", e?.message);
+  } finally {
+    workerInitRunning = false;
+  }
+}
+
+/** Mount the SPA shell + listen, for the Workers entry (worker/index.ts). */
+export function startWorkerApp(fetchAsset: (path: string) => Promise<Response>) {
+  workerFetchAsset = fetchAsset;
+  let shellHtml: string | null = null;
+  const renderShell = async () => {
+    if (shellHtml === null) {
+      const r = await fetchAsset("/shell.html");
+      if (!r.ok) throw new Error(`shell.html missing (${r.status})`);
+      shellHtml = await r.text();
+    }
+    return shellHtml;
+  };
+  registerSocialMetaRoutes(renderShell);
+  registerShellCatchAll(renderShell);
+  registerErrorHandler();
+  app.listen(3000);
+}
+
+/** Wrap a request so the isolate's one-time init runs first. */
+export async function ensureWorkerInit() { await workerInit(); }
+
+// ── Server startup (Node) ─────────────────────────────────────────────────────
 async function startServer() {
   // Connect to database + apply idempotent migrations. In production this must
   // succeed; in dev we tolerate an unreachable DB so the SPA and code-backed
@@ -3861,6 +4021,7 @@ async function startServer() {
   let renderShell: (url: string) => Promise<string>;
 
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });
     renderShell = async (url) => {
       const raw = fs.readFileSync(path.join(process.cwd(), "index.html"), "utf-8");
@@ -3889,27 +4050,14 @@ async function startServer() {
         }
       },
     }));
-    app.get("*", async (req, res) => {
-      const html = await renderShell(req.originalUrl);
-      res.send(injectMetaTags(html, {
-        title: `${SITE_NAME_META} — Curated Quotes & Dialectics`,
-        url: `${SITE_URL}${req.path}`,
-      }));
-    });
+    registerShellCatchAll(renderShell);
   }
 
-  // ── Global error handler — must be last ──────────────────────────────────
-  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const status  = err.status || err.statusCode || 500;
-    const message = IS_PROD ? "Internal server error" : (err.message || "Unknown error");
-    res.setHeader("Cache-Control", "no-store"); // never let a CDN keep an error
-    console.error(`[error] ${req.method} ${req.path} →`, err.message);
-    res.status(status).json({ error: message });
-  });
+  registerErrorHandler();
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`[invertedcomma] server running on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+if (!IS_WORKER) startServer();

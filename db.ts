@@ -3,6 +3,7 @@
  * Single Pool, all queries in one place. server.ts imports from here.
  */
 import pg from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
 import dotenv from "dotenv";
 import {
   recordRuntimeQuotesCacheHit,
@@ -18,18 +19,52 @@ if (!process.env.DATABASE_URL) {
 }
 
 const isLocalDb = /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL);
+const IS_WORKER = typeof navigator !== "undefined" && (navigator as any).userAgent === "Cloudflare-Workers";
 
-export const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: isLocalDb ? false : { rejectUnauthorized: false },
-  max: 10,
-  idleTimeoutMillis: 30_000,
-  connectionTimeoutMillis: 5_000,
-});
+function makePool(connectionString = process.env.DATABASE_URL!, opts: Partial<pg.PoolConfig> = {}): pg.Pool {
+  const p = new Pool({
+    connectionString,
+    ssl: isLocalDb || /sslmode=disable/.test(connectionString) ? false : { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
+    ...opts,
+  });
+  p.on("error", (err) => {
+    console.error("[db] Unexpected pool error:", err.message);
+  });
+  return p;
+}
 
-pool.on("error", (err) => {
-  console.error("[db] Unexpected pool error:", err.message);
-});
+// On Workers a socket opened in one request can't be used by another, so each
+// request gets its own small pool (via AsyncLocalStorage). On Node there's one
+// shared pool, as before.
+const requestPools = IS_WORKER ? new AsyncLocalStorage<pg.Pool>() : null;
+let workerConnectionString: string | undefined;
+
+/** Workers only: run fn with a fresh pool bound to this request. */
+export function runWithRequestPool<T>(fn: () => T, connectionString?: string): T {
+  if (connectionString) workerConnectionString = connectionString;
+  const p = makePool(workerConnectionString, { max: 3, idleTimeoutMillis: 2_000 });
+  return requestPools!.run(p, fn);
+}
+
+const nodePool: pg.Pool | null = IS_WORKER ? null : makePool();
+
+function currentPool(): pg.Pool {
+  if (nodePool) return nodePool;
+  const p = requestPools!.getStore();
+  if (!p) throw new Error("[db] no request pool — wrap the handler in runWithRequestPool()");
+  return p;
+}
+
+export const pool: pg.Pool = (nodePool ?? new Proxy({} as pg.Pool, {
+  get(_t, prop) {
+    const p: any = currentPool();
+    const v = p[prop];
+    return typeof v === "function" ? v.bind(p) : v;
+  },
+}));
 
 /** Run at startup — verifies connection is working */
 export async function testConnection() {
