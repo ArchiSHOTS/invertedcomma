@@ -27,16 +27,17 @@ try {
 }
 
 // After an admin edits quotes, ask GitHub Actions to rebuild + redeploy
-// (.github/workflows/deploy-worker.yml, "content-changed"). Debounced per
+// (.github/workflows/deploy-worker.yml via workflow_dispatch). Debounced per
 // isolate; the workflow's concurrency group collapses bursts across isolates.
-// Needs GITHUB_DISPATCH_TOKEN (fine-grained, this repo, Contents: read & write).
+// Needs DEPLOY_TRIGGER_TOKEN: a fine-grained token for this repo only with
+// "Actions: Read and write" — it can start workflows but can't change code.
 let lastDispatch = 0;
 setContentChangedHook(() => {
-  const token = process.env.GITHUB_DISPATCH_TOKEN;
+  const token = process.env.DEPLOY_TRIGGER_TOKEN;
   const repo = process.env.GITHUB_REPO || "ArchiSHOTS/invertedcomma";
   if (!token || Date.now() - lastDispatch < 60_000) return;
   lastDispatch = Date.now();
-  waitUntil(fetch(`https://api.github.com/repos/${repo}/dispatches`, {
+  waitUntil(fetch(`https://api.github.com/repos/${repo}/actions/workflows/deploy-worker.yml/dispatches`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${token}`,
@@ -44,11 +45,11 @@ setContentChangedHook(() => {
       "User-Agent": "invertedcomma-worker",
       "Content-Type": "application/json",
     },
-    body: JSON.stringify({ event_type: "content-changed" }),
+    body: JSON.stringify({ ref: "main" }),
   }).then(async (r) => {
-    if (!r.ok) console.warn(`[worker] redeploy dispatch failed ${r.status}: ${(await r.text()).slice(0, 200)}`);
+    if (!r.ok) console.warn(`[worker] redeploy request failed ${r.status}: ${(await r.text()).slice(0, 200)}`);
     else console.log("[worker] content changed — redeploy requested");
-  }).catch((e) => console.warn("[worker] redeploy dispatch error:", e?.message)));
+  }).catch((e) => console.warn("[worker] redeploy request error:", e?.message)));
 });
 
 let assets: Env["ASSETS"] | null = null;
