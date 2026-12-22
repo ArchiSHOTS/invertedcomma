@@ -24,7 +24,9 @@ const IS_WORKER = typeof navigator !== "undefined" && (navigator as any).userAge
 function makePool(connectionString = process.env.DATABASE_URL!, opts: Partial<pg.PoolConfig> = {}): pg.Pool {
   const p = new Pool({
     connectionString,
-    ssl: isLocalDb || /sslmode=disable/.test(connectionString) ? false : { rejectUnauthorized: false },
+    // Hyperdrive's local endpoint speaks plain TCP inside Cloudflare; it does
+    // the TLS to Neon itself.
+    ssl: isLocalDb || /sslmode=disable|\.hyperdrive\.local/.test(connectionString) ? false : { rejectUnauthorized: false },
     max: 10,
     idleTimeoutMillis: 30_000,
     connectionTimeoutMillis: 5_000,

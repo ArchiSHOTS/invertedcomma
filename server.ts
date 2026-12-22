@@ -516,10 +516,24 @@ let geminiClient: GoogleGenAI | null = null;
 let openaiClient: OpenAI | null = null;
 let groqClient: OpenAI | null = null;
 
+// Clients are created on first use: building three SDK clients costs CPU that
+// most requests (which never call AI) shouldn't pay — on Workers that's the
+// 10 ms budget of whichever request first touches the AI config.
+function lazyClient<T extends object>(make: () => T): T {
+  let real: T | null = null;
+  return new Proxy({} as T, {
+    get(_t, prop) {
+      real ??= make();
+      const v = (real as any)[prop];
+      return typeof v === "function" ? v.bind(real) : v;
+    },
+  });
+}
 function rebuildAIClients() {
-  geminiClient = aiConfig.geminiKey ? new GoogleGenAI({ apiKey: aiConfig.geminiKey }) : null;
-  openaiClient = aiConfig.openaiKey ? new OpenAI({ apiKey: aiConfig.openaiKey }) : null;
-  groqClient   = aiConfig.groqKey   ? new OpenAI({ apiKey: aiConfig.groqKey, baseURL: GROQ_BASE_URL }) : null;
+  const { geminiKey, openaiKey, groqKey } = aiConfig;
+  geminiClient = geminiKey ? lazyClient(() => new GoogleGenAI({ apiKey: geminiKey })) : null;
+  openaiClient = openaiKey ? lazyClient(() => new OpenAI({ apiKey: openaiKey })) : null;
+  groqClient   = groqKey   ? lazyClient(() => new OpenAI({ apiKey: groqKey, baseURL: GROQ_BASE_URL })) : null;
 }
 function providerReady(p: AIProvider): boolean {
   return p === "openai" ? !!openaiClient : p === "groq" ? !!groqClient : !!geminiClient;
@@ -3988,7 +4002,9 @@ async function workerInit() {
   if (workerInitDone || workerInitRunning) return;
   workerInitRunning = true;
   try {
-    await ensureAdmin();
+    // The deploy build runs the Node server, which already ensures the admin
+    // account; only a break-glass password reset needs it here.
+    if (ADMIN_PASSWORD_RESET) await ensureAdmin();
     await loadAIConfig();
     workerInitDone = true;
   } catch (e: any) {

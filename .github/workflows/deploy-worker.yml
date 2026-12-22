@@ -117,6 +117,29 @@ jobs:
           npx wrangler secret bulk /tmp/worker-secrets.json
           rm -f /tmp/worker-secrets.json
 
+      # Hyperdrive (free: 100k queries/day) keeps warm, pooled connections to
+      # Neon next to the Worker, so a request doesn't open its own TLS
+      # connection — less CPU and much lower latency. Best effort: needs the
+      # API token to have "Hyperdrive: Edit"; without it the Worker connects
+      # to Neon directly, as before.
+      - name: Hyperdrive (optional)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          name=invertedcomma-neon
+          id=$(npx wrangler hyperdrive list 2>/dev/null | grep "$name" | grep -oE '[0-9a-f]{32}' | head -1 || true)
+          if [ -z "$id" ]; then
+            # Hyperdrive doesn't accept channel_binding; it does its own TLS to Neon.
+            conn=$(node -e 'const u=new URL(process.env.DATABASE_URL); u.searchParams.delete("channel_binding"); console.log(u.toString())')
+            echo "::add-mask::$conn"
+            id=$(npx wrangler hyperdrive create "$name" --connection-string="$conn" --caching-disabled 2>&1 | tee /tmp/hd.log | grep -oE '[0-9a-f]{32}' | head -1 || true)
+            [ -n "$id" ] || { echo "::warning::Hyperdrive not set up (token may lack Hyperdrive: Edit) — connecting to Neon directly."; tail -5 /tmp/hd.log | grep -v "$conn" || true; exit 0; }
+          fi
+          echo "Hyperdrive id: $id"
+          sed -i "s#  \"observability\": { \"enabled\": true },#  \"observability\": { \"enabled\": true },\n  \"hyperdrive\": [{ \"binding\": \"HYPERDRIVE\", \"id\": \"$id\" }],#" wrangler.jsonc
+          grep -n hyperdrive wrangler.jsonc | head -3
+
       - name: Deploy
         id: deploy
         env:
