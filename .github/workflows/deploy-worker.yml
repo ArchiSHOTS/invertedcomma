@@ -191,6 +191,15 @@ jobs:
         run: |
           P=https://www.invertedcomma.com
           fail=0
+          # Cloudflare's bot protection may challenge requests from CI runners
+          # (403 + cf-mitigated). That's the zone's security settings working, not
+          # the app failing, so the live check is skipped in that case.
+          h=$(curl -s -D - -o /tmp/body "$P/api/health")
+          echo "$h" | grep -iE "^(HTTP|server|cf-mitigated|cf-ray|x-edge-cache)" | tr -d '\r'
+          if echo "$h" | grep -qi '^cf-mitigated'; then
+            echo "::warning::Live domain challenged CI traffic (Cloudflare bot protection) — skipping live checks."
+            exit 0
+          fi
           for p in /api/health / /control /sitemap.xml /robots.txt "/api/quotes?limit=1" /api/og/default; do
             code=$(curl -s -o /dev/null -w "%{http_code}" "$P$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
           done
