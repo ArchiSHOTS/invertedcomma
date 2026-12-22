@@ -1,6 +1,6 @@
 # Builds and deploys invertedcomma.com to Cloudflare Workers (free plan).
 #
-# Runs on: a push to the Worker branch, a manual run, a nightly refresh, and
+# Runs on: a push to main, a manual run, a nightly refresh, and
 # "content-changed" (sent by the Worker after an admin edits quotes, so the
 # bundled snapshot and pre-rendered images catch up within a few minutes).
 #
@@ -18,7 +18,7 @@ name: Deploy to Cloudflare Workers
 
 on:
   push:
-    branches: [claude/project-thread-jbc8lw]
+    branches: [main]
   workflow_dispatch:
   repository_dispatch:
     types: [content-changed]
