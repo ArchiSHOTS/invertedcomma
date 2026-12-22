@@ -1,0 +1,20 @@
+name: diag-preview (temporary)
+on:
+  push:
+    branches: [claude/project-thread-jbc8lw]
+    paths: [.github/workflows/diag-preview.yml]
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          for base in https://invertedcomma.advanirajesh.workers.dev https://www.invertedcomma.com; do
+            for ua in "WhatsApp/2.23.20.0 A" "facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)"; do
+              echo "=== $base  UA=$ua"
+              curl -s -A "$ua" -D /tmp/h -o /tmp/b "$base/q/without-music-life-would-be-mistake-nietzsche/"
+              grep -iE "^HTTP|^cf-mitigated|^content-type|^x-edge-cache" /tmp/h | tr -d '\r'
+              grep -oE '<meta property="og:(title|image)"[^>]*>' /tmp/b | head -2
+              img=$(grep -oE '<meta property="og:image" content="[^"]+"' /tmp/b | sed 's/.*content="//;s/"$//' | sed "s#https://www.invertedcomma.com#$base#")
+              [ -n "$img" ] && curl -s -A "$ua" -o /dev/null -w "image %{http_code} %{content_type} %{size_download} bytes\n" "$img"
+            done
+          done
