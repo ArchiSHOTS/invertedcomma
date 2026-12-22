@@ -47,7 +47,7 @@ request**, 5 Cron Triggers, 20,000 static files per deploy. Native modules
    and every variable from Render's Environment tab under the same name
    (at least `DATABASE_URL`, `JWT_SECRET`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`).
    Keep `JWT_SECRET` the same as Render's so people stay logged in.
-4. Run **Actions → Deploy to Cloudflare Workers → Run workflow**. The log ends
+4. Push to the Worker branch, or (once merged) run **Actions → Deploy to Cloudflare Workers → Run workflow**. The log ends
    with the test URL and a smoke test.
 
 To move the domain later: Worker → Settings → Domains & Routes → add
