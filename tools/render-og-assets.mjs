@@ -55,13 +55,23 @@ async function locs(sitemapPath) {
   return [...xml.matchAll(/<loc>([^<]+)<\/loc>/g)].map((m) => new URL(m[1]).pathname);
 }
 
+// One image failing (e.g. a Neon hiccup) must not fail the deploy: retry, then
+// keep whatever file the last run left (or the default-image fallback).
+let failures = 0;
 async function save(url, assetPath) {
-  const r = await fetch(BASE + url);
-  if (!r.ok) { console.warn(`[og] ${url} → ${r.status}`); return false; }
-  const file = path.join(OUT, assetPath);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  fs.writeFileSync(file, Buffer.from(await r.arrayBuffer()));
-  return true;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const r = await fetch(BASE + url, { signal: AbortSignal.timeout(30_000) });
+      if (!r.ok) { if (r.status === 404) { console.warn(`[og] ${url} → 404`); return false; } throw new Error(`HTTP ${r.status}`); }
+      const file = path.join(OUT, assetPath);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, Buffer.from(await r.arrayBuffer()));
+      return true;
+    } catch (e) {
+      if (attempt === 3) { failures++; console.warn(`[og] ${url} failed: ${e.message}`); return false; }
+      await new Promise((r) => setTimeout(r, 2_000 * attempt));
+    }
+  }
 }
 
 async function pool(items, fn) {
@@ -117,15 +127,25 @@ async function main() {
     });
     console.log(`[og] quotes: ${rendered} rendered, ${skipped} unchanged`);
 
+    // Author cards show the author's quote count: redraw only when it changed.
+    const authorCounts = new Map();
+    for (const q of quotes) {
+      const slug = (q.author || "").toLowerCase().replace(/[^a-z0-9]+/g, "-");
+      authorCounts.set(slug, (authorCounts.get(slug) || 0) + 1);
+    }
+    let authorsDrawn = 0;
     await pool(authorSlugs, async (slug) => {
       if (++files > MAX_FILES) return;
-      await save(`/api/og/author/${encodeURIComponent(slug)}`, ogAssetPath("author", slug));
+      const ap = ogAssetPath("author", slug);
+      const h = `n${authorCounts.get(slug) || 0}`;
+      if (manifest[ap] === h && fs.existsSync(path.join(OUT, ap))) return;
+      if (await save(`/api/og/author/${encodeURIComponent(slug)}`, ap)) { manifest[ap] = h; authorsDrawn++; }
     });
     await pool(tags, async (tag) => {
       if (++files > MAX_FILES) return;
       await save(`/api/og/tag/${encodeURIComponent(tag)}`, ogAssetPath("tag", tag));
     });
-    console.log(`[og] authors: ${authorSlugs.length}, tags: ${tags.length}`);
+    console.log(`[og] authors: ${authorSlugs.length} (${authorsDrawn} redrawn), tags: ${tags.length}`);
 
     // Social cards: only quotes with a saved social bundle (what Buffer posts use).
     let cardQuotes = [];
@@ -151,6 +171,7 @@ async function main() {
       if (await save(`/api/og/card/${encodeURIComponent(slug)}?card=${card}&format=${format}&theme=${theme}`, ap)) { manifest[ap] = h; cards++; }
     });
     console.log(`[og] social cards: ${cards} rendered for ${cardQuotes.length} quotes`);
+    if (failures) console.warn(`[og] ${failures} image(s) failed after retries — previous files kept`);
     if (files > MAX_FILES) console.warn(`[og] hit the ${MAX_FILES}-file cap — the rest fall back to the default image`);
 
     fs.mkdirSync(path.dirname(MANIFEST), { recursive: true });
