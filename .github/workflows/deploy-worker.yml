@@ -147,6 +147,12 @@ jobs:
               code=$(curl -s -o /dev/null -w "%{http_code}" "$URL$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
             done
           fi
+          # The browser sends an Origin header on API calls; the API must accept
+          # this host's own origin (EXTRA_ALLOWED_ORIGINS) and refuse others.
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$URL/api/auth/login" -H "Origin: $URL" -H "Content-Type: application/json" -d '{"email":"nobody@example.com","password":"wrong-password"}')
+          echo "$code login from own origin (expect 401)"; [ "$code" = "401" ] || fail=1
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$URL/api/auth/login" -H "Origin: https://evil.example.com" -H "Content-Type: application/json" -d '{}')
+          echo "$code login from another origin (expect 403)"; [ "$code" = "403" ] || fail=1
           exit $fail
 
       # New images went out with this deploy; drop the old ones from the edge.

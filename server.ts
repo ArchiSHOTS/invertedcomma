@@ -159,12 +159,19 @@ app.use(helmet({
 }));
 
 // ── Security: CORS ────────────────────────────────────────────────────────────
-const ALLOWED_ORIGINS = IS_PROD
-  ? [
-      "https://www.invertedcomma.com",
-      "https://invertedcomma.com",
-    ]
-  : ["http://localhost:3000", "http://localhost:5173"];
+// EXTRA_ALLOWED_ORIGINS (comma-separated, exact origins) adds hosts such as the
+// Cloudflare test copy (*.workers.dev). Set in wrangler.jsonc → vars.
+const EXTRA_ALLOWED_ORIGINS = (process.env.EXTRA_ALLOWED_ORIGINS || "")
+  .split(",").map((o) => o.trim().replace(/\/+$/, "")).filter(Boolean);
+const ALLOWED_ORIGINS = [
+  ...(IS_PROD
+    ? [
+        "https://www.invertedcomma.com",
+        "https://invertedcomma.com",
+      ]
+    : ["http://localhost:3000", "http://localhost:5173"]),
+  ...EXTRA_ALLOWED_ORIGINS,
+];
 
 // IMPORTANT: CORS is scoped to /api only. The static frontend (HTML, JS, CSS,
 // fonts) must never be gated by the API origin allowlist — otherwise asset

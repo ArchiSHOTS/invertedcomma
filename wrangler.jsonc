@@ -24,7 +24,9 @@
   "triggers": { "crons": ["*/20 * * * *"] },
   "observability": { "enabled": true },
   "vars": {
-    "NODE_ENV": "production"
+    "NODE_ENV": "production",
+    // The test copy's own address, so the API accepts requests from it.
+    "EXTRA_ALLOWED_ORIGINS": "https://invertedcomma.advanirajesh.workers.dev"
   }
   // Optional, after creating it in the dashboard (free plan: 100k queries/day):
   // "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "<hyperdrive id>" }]
