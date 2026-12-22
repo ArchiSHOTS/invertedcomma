@@ -127,18 +127,25 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: |
-          name=invertedcomma-neon
-          id=$(npx wrangler hyperdrive list 2>/dev/null | grep "$name" | grep -oE '[0-9a-f]{32}' | head -1 || true)
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs"
+          auth="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          id=$(curl -s -H "$auth" "$api" | jq -r '.result[]? | select(.name=="invertedcomma-neon") | .id' | head -1)
           if [ -z "$id" ]; then
-            # Hyperdrive doesn't accept channel_binding; it does its own TLS to Neon.
-            conn=$(node -e 'const u=new URL(process.env.DATABASE_URL); u.searchParams.delete("channel_binding"); console.log(u.toString())')
-            echo "::add-mask::$conn"
-            id=$(npx wrangler hyperdrive create "$name" --connection-string="$conn" --caching-disabled 2>&1 | tee /tmp/hd.log | grep -oE '[0-9a-f]{32}' | head -1 || true)
-            [ -n "$id" ] || { echo "::warning::Hyperdrive not set up (token may lack Hyperdrive: Edit) — connecting to Neon directly."; tail -5 /tmp/hd.log | grep -v "$conn" || true; exit 0; }
+            body=$(node -e '
+              const u = new URL(process.env.DATABASE_URL);
+              console.log(JSON.stringify({
+                name: "invertedcomma-neon",
+                origin: { scheme: "postgres", host: u.hostname, port: Number(u.port || 5432),
+                          database: u.pathname.slice(1), user: decodeURIComponent(u.username),
+                          password: decodeURIComponent(u.password) },
+                caching: { disabled: true },
+              }));')
+            resp=$(curl -s -X POST -H "$auth" -H "Content-Type: application/json" "$api" --data "$body")
+            id=$(echo "$resp" | jq -r '.result.id // empty')
+            [ -n "$id" ] || { echo "::warning::Hyperdrive not set up (token may lack Hyperdrive: Edit) — connecting to Neon directly. $(echo "$resp" | jq -c '.errors')"; exit 0; }
           fi
-          echo "Hyperdrive id: $id"
+          echo "Hyperdrive config found"
           sed -i "s#  \"observability\": { \"enabled\": true },#  \"observability\": { \"enabled\": true },\n  \"hyperdrive\": [{ \"binding\": \"HYPERDRIVE\", \"id\": \"$id\" }],#" wrangler.jsonc
-          grep -n hyperdrive wrangler.jsonc | head -3
 
       - name: Deploy
         id: deploy
