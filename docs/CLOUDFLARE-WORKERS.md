@@ -28,7 +28,7 @@ request**, 5 Cron Triggers, 20,000 static files per deploy. Native modules
   Social cards (`/api/og/card/...`) are rendered for quotes with a saved social
   bundle, in the formats/themes set by `OG_CARD_FORMATS` / `OG_CARD_THEMES`.
 - **New or edited quotes**: the Worker asks GitHub Actions to redeploy
-  (`content-changed`, needs `GITHUB_DISPATCH_TOKEN`). Until it finishes (a few
+  (a `workflow_dispatch` run, needs `DEPLOY_TRIGGER_TOKEN`: a fine-grained token for this repo only with "Actions: Read and write"). Until it finishes (a few
   minutes), quote pages read the new quote straight from Neon; list pages and
   images catch up after the deploy.
 - **Rate limits**: in-memory per isolate only. Use Cloudflare's free WAF
