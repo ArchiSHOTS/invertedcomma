@@ -102,6 +102,8 @@ export function normalizeDbRow(r: any): Quote {
     likes: r.likes ?? 0,
     bookmarks: r.bookmarks ?? 0,
     status: r.status ?? "published",
+    // Day precision is all the sitemap's <lastmod> needs.
+    createdAt: r.created_at ? new Date(r.created_at).toISOString().slice(0, 10) : undefined,
   } as Quote;
 }
 
@@ -184,9 +186,22 @@ function readJson(filePath: string): any | null {
   }
 }
 
+// Workers have no disk: the worker entry hands over the build-time snapshot,
+// bundled into the script and decoded once when the isolate starts (startup
+// CPU, not the 10 ms per-request budget).
+let embeddedPayload: any | null = null;
+export function setEmbeddedSnapshot(payload: any) {
+  embeddedPayload = payload;
+  // Build the lookup maps now, at isolate startup (1 s budget), instead of on
+  // the first request (10 ms budget).
+  snapshot = null;
+  loadFromDisk();
+}
+
 function loadFromDisk(): boolean {
-  for (const paths of snapshotPaths()) {
-    const payload =
+  const sources = embeddedPayload ? [{ gz: "(bundled)", json: "", tags: "" }] : snapshotPaths();
+  for (const paths of sources) {
+    const payload = embeddedPayload ??
       readGzJson(paths.gz) ??
       readJson(paths.json);
     if (!payload?.quotes) continue;
@@ -203,7 +218,8 @@ function loadFromDisk(): boolean {
       source: "disk",
       partial: payload.partial === true,
     };
-    recordSnapshotDiskLoad(quotes.length, approxJsonBytes(payload));
+    // Skip the size estimate for the bundled snapshot: it would re-stringify MBs at startup.
+    recordSnapshotDiskLoad(quotes.length, embeddedPayload ? 0 : approxJsonBytes(payload));
     console.log(
       `[snapshot] loaded ${quotes.length} quotes from disk (${paths.gz})` +
       (snapshot.partial ? " — PARTIAL (seed-only), will self-heal from Neon" : "")
@@ -370,8 +386,18 @@ export async function rebuildPublishedSnapshotFromDb(): Promise<number> {
   return quotes.length;
 }
 
+// Workers: re-reading the whole catalogue from Neon would blow the 10 ms CPU
+// budget, so instead the worker entry sets a hook that asks GitHub Actions to
+// rebuild and redeploy (fresh snapshot + images). Until then, new quotes are
+// still served: resolvePublishedQuote() falls back to a per-slug Neon read.
+let contentChangedHook: (() => void) | null = null;
+export function setContentChangedHook(fn: () => void) {
+  contentChangedHook = fn;
+}
+
 /** Debounced rebuild after admin writes — one Neon read per burst. */
 export function scheduleSnapshotRebuild() {
+  if (contentChangedHook) { contentChangedHook(); return; }
   if (rebuildTimer) clearTimeout(rebuildTimer);
   rebuildTimer = setTimeout(() => {
     rebuildTimer = null;

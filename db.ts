@@ -3,6 +3,7 @@
  * Single Pool, all queries in one place. server.ts imports from here.
  */
 import pg from "pg";
+import { AsyncLocalStorage } from "node:async_hooks";
 import dotenv from "dotenv";
 import {
   recordRuntimeQuotesCacheHit,
@@ -18,18 +19,54 @@ if (!process.env.DATABASE_URL) {
 }
 
 const isLocalDb = /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL);
+const IS_WORKER = typeof navigator !== "undefined" && (navigator as any).userAgent === "Cloudflare-Workers";
 
-export const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  ssl: isLocalDb ? false : { rejectUnauthorized: false },
-  max: 10,
-  idleTimeoutMillis: 30_000,
-  connectionTimeoutMillis: 5_000,
-});
+function makePool(connectionString = process.env.DATABASE_URL!, opts: Partial<pg.PoolConfig> = {}): pg.Pool {
+  const p = new Pool({
+    connectionString,
+    // Hyperdrive's local endpoint speaks plain TCP inside Cloudflare; it does
+    // the TLS to Neon itself.
+    ssl: isLocalDb || /sslmode=disable|\.hyperdrive\.local/.test(connectionString) ? false : { rejectUnauthorized: false },
+    max: 10,
+    idleTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 5_000,
+    ...opts,
+  });
+  p.on("error", (err) => {
+    console.error("[db] Unexpected pool error:", err.message);
+  });
+  return p;
+}
 
-pool.on("error", (err) => {
-  console.error("[db] Unexpected pool error:", err.message);
-});
+// On Workers a socket opened in one request can't be used by another, so each
+// request gets its own small pool (via AsyncLocalStorage). On Node there's one
+// shared pool, as before.
+const requestPools = IS_WORKER ? new AsyncLocalStorage<pg.Pool>() : null;
+let workerConnectionString: string | undefined;
+
+/** Workers only: run fn with a fresh pool bound to this request. */
+export function runWithRequestPool<T>(fn: () => T, connectionString?: string): T {
+  if (connectionString) workerConnectionString = connectionString;
+  const p = makePool(workerConnectionString, { max: 3, idleTimeoutMillis: 2_000 });
+  return requestPools!.run(p, fn);
+}
+
+const nodePool: pg.Pool | null = IS_WORKER ? null : makePool();
+
+function currentPool(): pg.Pool {
+  if (nodePool) return nodePool;
+  const p = requestPools!.getStore();
+  if (!p) throw new Error("[db] no request pool — wrap the handler in runWithRequestPool()");
+  return p;
+}
+
+export const pool: pg.Pool = (nodePool ?? new Proxy({} as pg.Pool, {
+  get(_t, prop) {
+    const p: any = currentPool();
+    const v = p[prop];
+    return typeof v === "function" ? v.bind(p) : v;
+  },
+}));
 
 /** Run at startup — verifies connection is working */
 export async function testConnection() {
@@ -631,8 +668,14 @@ let runtimeQuotesCache: { rows: any[]; expiresAt: number } | null = null;
 // the list can lag up to the TTL — acceptable, and they were never real-time.)
 const RUNTIME_QUOTES_CACHE_TTL_MS = 3_600_000;
 
-function invalidateRuntimeQuotesCache() {
+// `slugs`: purge just these quotes' cached cards/pages at the CDN. Omitted →
+// purge every OG image (bulk edits, where we don't know which quotes changed).
+function invalidateRuntimeQuotesCache(slugs?: string[]) {
   runtimeQuotesCache = null;
+  import("./cdn-purge.ts").then((c) => {
+    if (slugs) c.purgeQuotes(slugs);
+    else c.purgeAllCards(new URL(process.env.SITE_URL || "https://www.invertedcomma.com").host);
+  }).catch(() => {});
   import("./published-snapshot.ts").then((m) => {
     m.invalidatePublishedSnapshot();
     m.scheduleSnapshotRebuild();
@@ -751,7 +794,7 @@ export async function deletePendingWikiquoteQuotes(): Promise<number> {
   const { rowCount } = await pool.query(
     "DELETE FROM runtime_quotes WHERE status = 'pending' AND source_type = 'wikiquote'"
   );
-  invalidateRuntimeQuotesCache();
+  invalidateRuntimeQuotesCache([]); // pending quotes were never public
   return rowCount ?? 0;
 }
 
@@ -821,7 +864,7 @@ export async function createRuntimeQuote(q: any) {
      q.tags ?? [], q.sourceType ?? "book", q.status ?? "pending", q.submittedBy ?? null,
      normalizeQuoteText(q.text), q.aiFlagSuggestion ?? null, q.aiFlagReason ?? null]
   );
-  invalidateRuntimeQuotesCache();
+  invalidateRuntimeQuotesCache([]); // brand-new quote: nothing cached at the CDN yet
   return rows[0];
 }
 
@@ -844,13 +887,17 @@ export async function updateRuntimeQuote(id: string, fields: any) {
   const { rows } = await pool.query(
     `UPDATE runtime_quotes SET ${sets.join(",")} WHERE id=$${i} OR slug=$${i} RETURNING *`, vals
   );
-  invalidateRuntimeQuotesCache();
+  // `enrichment` (Deep Dive) is not part of the published snapshot (LIST_COLS),
+  // so an enrichment-only save must not trigger a full ~4 MB snapshot re-read
+  // from Neon. The AI batch saves one every 20 min, which did exactly that.
+  const onlyEnrichment = Object.keys(fields).every((k) => k === "enrichment" || fields[k] === undefined);
+  if (!onlyEnrichment) invalidateRuntimeQuotesCache(rows[0] ? [rows[0].slug] : []);
   return rows[0] ?? null;
 }
 
 export async function deleteRuntimeQuote(id: string) {
-  await pool.query("DELETE FROM runtime_quotes WHERE id=$1", [id]);
-  invalidateRuntimeQuotesCache();
+  const { rows } = await pool.query("DELETE FROM runtime_quotes WHERE id=$1 RETURNING slug", [id]);
+  invalidateRuntimeQuotesCache(rows.map((r: any) => r.slug));
 }
 
 /** Apply shared attributes (category, source, sourceUrl, year, extra tags) to many runtime quotes at once. */

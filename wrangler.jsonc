@@ -1,0 +1,41 @@
+// Cloudflare Workers config — the free-plan home for invertedcomma.com.
+// Build first: `npm run build:worker` (React build, snapshot, OG images).
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "invertedcomma",
+  "main": "worker/index.ts",
+  "compatibility_date": "2026-12-01",
+  "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": true,
+  // The live domains (added in the dashboard on 22 Dec 2026). Listed here so
+  // every deploy keeps them attached.
+  "routes": [
+    { "pattern": "www.invertedcomma.com", "custom_domain": true },
+    { "pattern": "invertedcomma.com", "custom_domain": true }
+  ],
+  // Smaller script → faster isolate startup (1 s limit).
+  "minify": true,
+  "assets": {
+    "directory": "dist-worker/assets",
+    "binding": "ASSETS",
+    // index.html is renamed to shell.html so "/" reaches the Worker, which
+    // injects per-page meta tags.
+    "html_handling": "none",
+    "not_found_handling": "none"
+  },
+  "rules": [{ "type": "Data", "globs": ["**/*.gz"], "fallthrough": true }],
+  "alias": {
+    "@napi-rs/canvas": "./worker/stub.ts",
+    "vite": "./worker/stub.ts"
+  },
+  // AI batch: one quote every 20 minutes (was a setInterval on Render).
+  "triggers": { "crons": ["*/20 * * * *"] },
+  "observability": { "enabled": true },
+  "vars": {
+    "NODE_ENV": "production",
+    // The test copy's own address, so the API accepts requests from it.
+    "EXTRA_ALLOWED_ORIGINS": "https://invertedcomma.advanirajesh.workers.dev"
+  }
+  // Optional, after creating it in the dashboard (free plan: 100k queries/day):
+  // "hyperdrive": [{ "binding": "HYPERDRIVE", "id": "<hyperdrive id>" }]
+}

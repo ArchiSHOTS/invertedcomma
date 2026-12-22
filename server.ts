@@ -5,7 +5,7 @@ import dotenv from "dotenv";
 import helmet from "helmet";
 import compression from "compression";
 import cors from "cors";
-import rateLimit from "express-rate-limit";
+import rateLimit, { ipKeyGenerator } from "express-rate-limit";
 import { z, ZodSchema } from "zod";
 
 // @napi-rs/canvas — server-side PNG generation for OG images
@@ -13,6 +13,7 @@ let createCanvas: any = null;
 let loadImage: any = null;
 let GlobalFonts: any = null;
 try {
+  if (typeof navigator !== "undefined" && (navigator as any).userAgent === "Cloudflare-Workers") throw new Error("no native canvas on Workers");
   const canvasMod = await import("@napi-rs/canvas");
   createCanvas  = canvasMod.createCanvas;
   loadImage     = canvasMod.loadImage;
@@ -34,7 +35,7 @@ try {
   }
   // logo.svg sets its wordmark in Avenir; Nunito Sans is the closest open match.
   for (const fam of ["Avenir", "Avenir-Roman"]) reg("nunito-sans-latin-400-normal.woff2", fam);
-} catch { console.warn("[og] @napi-rs/canvas not available — OG images will 404"); }
+} catch { console.warn("[og] @napi-rs/canvas not available — OG images come from pre-rendered files"); }
 
 import {
   drawQuoteCard, drawTextCard, setCanvasFactory, setRenderScale, type TextCardContent,
@@ -43,22 +44,28 @@ import {
 } from "./src/lib/quoteCard";
 import { GoogleGenAI } from "@google/genai";
 import OpenAI from "openai";
-import { createServer as createViteServer } from "vite";
 import { getEnrichedQuotes, AVAILABLE_TAGS } from "./src/data/quotes.ts";
 import { DiscussionStore, Comment } from "./src/types.ts";
 
-// Auth: bcrypt + jwt
-let bcrypt: any = null;
+// Auth: PBKDF2 (Web Crypto) password hashes + jwt
+import { hashPassword, verifyPassword, needsRehash } from "./password.ts";
 let jwt: any = null;
-try { bcrypt = (await import("bcrypt")).default; } catch { console.warn("[auth] bcrypt not installed — run: npm install bcrypt @types/bcrypt"); }
 try { jwt = (await import("jsonwebtoken")).default; } catch { console.warn("[auth] jsonwebtoken not installed — run: npm install jsonwebtoken @types/jsonwebtoken"); }
 
-// Google OAuth — server-side ID token verification
-let googleClient: any = null;
-try {
-  const { OAuth2Client } = await import("google-auth-library");
-  googleClient = new OAuth2Client();
-} catch { console.warn("[auth] google-auth-library not installed — Google sign-in disabled"); }
+// Google OAuth — server-side ID token verification against Google's public keys
+// (jose works on Node and on Cloudflare Workers; google-auth-library does not).
+import { createRemoteJWKSet, jwtVerify } from "jose";
+const GOOGLE_JWKS = createRemoteJWKSet(new URL("https://www.googleapis.com/oauth2/v3/certs"));
+async function verifyGoogleIdToken(idToken: string, audience: string): Promise<any> {
+  const { payload } = await jwtVerify(idToken, GOOGLE_JWKS, {
+    audience,
+    issuer: ["https://accounts.google.com", "accounts.google.com"],
+  });
+  return payload;
+}
+
+/** True inside a Cloudflare Worker (workerd), false on Node. */
+export const IS_WORKER = typeof navigator !== "undefined" && (navigator as any).userAgent === "Cloudflare-Workers";
 
 dotenv.config();
 
@@ -102,14 +109,25 @@ import {
   type QuotesQueryParams,
 } from "./published-snapshot.ts";
 import { getEgressMetrics, recordEndpointDbRead } from "./egress-metrics.ts";
+import { purgeQuotes, quoteCacheTag } from "./cdn-purge.ts";
+import { ogAssetPath } from "./og-asset-path.ts";
+import { usageCounter, startUsageMonitor, getUsage } from "./usage-monitor.ts";
 
 const app = express();
 const PORT = process.env.PORT ? Number(process.env.PORT) : 3000;
 const IS_PROD = process.env.NODE_ENV === "production";
+// Render (and any CDN in front of it) are reverse proxies. Without this every
+// visitor shares the proxy's IP, so rate limits act globally and
+// express-rate-limit logs ERR_ERL_UNEXPECTED_X_FORWARDED_FOR.
+app.set("trust proxy", Number(process.env.TRUST_PROXY_HOPS ?? 1));
 
 // ── Compression: gzip/brotli all responses — JSON quote payloads shrink ~70-80%,
 // the single biggest lever on Neon egress short of paginating /api/quotes.
-app.use(compression());
+// Counts bytes actually sent (post-compression) for the free-tier usage alarm.
+app.use(usageCounter());
+// On Workers, Cloudflare compresses at the edge; doing it here would only burn
+// the 10 ms CPU budget.
+if (!IS_WORKER) app.use(compression());
 
 // ── Security: HTTP headers ────────────────────────────────────────────────────
 app.use(helmet({
@@ -141,12 +159,19 @@ app.use(helmet({
 }));
 
 // ── Security: CORS ────────────────────────────────────────────────────────────
-const ALLOWED_ORIGINS = IS_PROD
-  ? [
-      "https://www.invertedcomma.com",
-      "https://invertedcomma.com",
-    ]
-  : ["http://localhost:3000", "http://localhost:5173"];
+// EXTRA_ALLOWED_ORIGINS (comma-separated, exact origins) adds hosts such as the
+// Cloudflare test copy (*.workers.dev). Set in wrangler.jsonc → vars.
+const EXTRA_ALLOWED_ORIGINS = (process.env.EXTRA_ALLOWED_ORIGINS || "")
+  .split(",").map((o) => o.trim().replace(/\/+$/, "")).filter(Boolean);
+const ALLOWED_ORIGINS = [
+  ...(IS_PROD
+    ? [
+        "https://www.invertedcomma.com",
+        "https://invertedcomma.com",
+      ]
+    : ["http://localhost:3000", "http://localhost:5173"]),
+  ...EXTRA_ALLOWED_ORIGINS,
+];
 
 // IMPORTANT: CORS is scoped to /api only. The static frontend (HTML, JS, CSS,
 // fonts) must never be gated by the API origin allowlist — otherwise asset
@@ -172,29 +197,72 @@ app.use("/api", (err: any, req: express.Request, res: express.Response, next: ex
 });
 
 // ── Security: Rate limiting ───────────────────────────────────────────────────
+// Behind Cloudflare, req.ip is a Cloudflare edge IP shared by many visitors;
+// CF-Connecting-IP carries the real one. (Spoofing it only lets a client dodge
+// its own limit, which changing IP does anyway.)
+const clientKey = (req: express.Request) =>
+  ipKeyGenerator(String(req.headers["cf-connecting-ip"] || req.ip || ""));
 // Generic: 120 req / minute per IP
+// express-rate-limit's MemoryStore starts a timer when created, which Workers
+// forbid outside a request. This store does the same counting without timers.
+// (Per isolate only; Cloudflare's own rate-limit rule is the real guard there.)
+class TimerlessMemoryStore {
+  localKeys = true;
+  private windowMs = 60_000;
+  private hits = new Map<string, { count: number; resetTime: Date }>();
+  init(options: { windowMs: number }) { this.windowMs = options.windowMs; }
+  private entry(key: string) {
+    const now = Date.now();
+    let e = this.hits.get(key);
+    if (!e || e.resetTime.getTime() <= now) {
+      if (this.hits.size > 10_000) {
+        for (const [k, v] of this.hits) if (v.resetTime.getTime() <= now) this.hits.delete(k);
+      }
+      e = { count: 0, resetTime: new Date(now + this.windowMs) };
+      this.hits.set(key, e);
+    }
+    return e;
+  }
+  async get(key: string) { const e = this.hits.get(key); return e ? { totalHits: e.count, resetTime: e.resetTime } : undefined; }
+  async increment(key: string) { const e = this.entry(key); e.count++; return { totalHits: e.count, resetTime: e.resetTime }; }
+  async decrement(key: string) { const e = this.hits.get(key); if (e && e.count > 0) e.count--; }
+  async resetKey(key: string) { this.hits.delete(key); }
+  async resetAll() { this.hits.clear(); }
+}
+// RATE_LIMITS_OFF=1 is only for the local OG pre-render run (tools/render-og-assets.mjs).
+const limiterStore = () => ({
+  ...(IS_WORKER ? { store: new TimerlessMemoryStore() } : {}),
+  ...(process.env.RATE_LIMITS_OFF === "1" ? { skip: () => true } : {}),
+});
+
 const generalLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 60_000,
   max: 120,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "Too many requests — please slow down." },
 });
 
 // Auth routes: 10 attempts / 15 minutes per IP (brute-force protection)
 const authLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 15 * 60_000,
   max: 10,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "Too many login attempts — please try again in 15 minutes." },
 });
 
 // AI routes: expensive, limit to 30 / 10 minutes per IP
 const aiLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 10 * 60_000,
   max: 30,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "AI rate limit reached — please wait a few minutes." },
 });
@@ -202,12 +270,27 @@ const aiLimiter = rateLimit({
 // Public quote submissions: IP-level guard layered on top of the per-user
 // daily cap enforced in the route handler itself.
 const submitLimiter = rateLimit({
+  ...limiterStore(),
   windowMs: 10 * 60_000,
   max: 10,
   standardHeaders: "draft-7",
+  keyGenerator: clientKey,
   legacyHeaders: false,
   message: { error: "Too many submissions — please slow down." },
 });
+
+// Public pages and preview images: generous for people, but stops one crawler
+// IP from walking all ~7.7k quotes (and their images) in minutes.
+const crawlLimiter = rateLimit({
+  ...limiterStore(),
+  windowMs: 60_000,
+  max: Number(process.env.CRAWL_LIMIT_PER_MIN ?? 60),
+  standardHeaders: "draft-7",
+  keyGenerator: clientKey,
+  legacyHeaders: false,
+  message: "Too many requests — please slow down.",
+});
+app.use(["/q/", "/author/", "/tag/", "/api/og/"], crawlLimiter);
 
 // Rate-limit only the API — never throttle static asset delivery.
 app.use("/api", generalLimiter);
@@ -433,10 +516,24 @@ let geminiClient: GoogleGenAI | null = null;
 let openaiClient: OpenAI | null = null;
 let groqClient: OpenAI | null = null;
 
+// Clients are created on first use: building three SDK clients costs CPU that
+// most requests (which never call AI) shouldn't pay — on Workers that's the
+// 10 ms budget of whichever request first touches the AI config.
+function lazyClient<T extends object>(make: () => T): T {
+  let real: T | null = null;
+  return new Proxy({} as T, {
+    get(_t, prop) {
+      real ??= make();
+      const v = (real as any)[prop];
+      return typeof v === "function" ? v.bind(real) : v;
+    },
+  });
+}
 function rebuildAIClients() {
-  geminiClient = aiConfig.geminiKey ? new GoogleGenAI({ apiKey: aiConfig.geminiKey }) : null;
-  openaiClient = aiConfig.openaiKey ? new OpenAI({ apiKey: aiConfig.openaiKey }) : null;
-  groqClient   = aiConfig.groqKey   ? new OpenAI({ apiKey: aiConfig.groqKey, baseURL: GROQ_BASE_URL }) : null;
+  const { geminiKey, openaiKey, groqKey } = aiConfig;
+  geminiClient = geminiKey ? lazyClient(() => new GoogleGenAI({ apiKey: geminiKey })) : null;
+  openaiClient = openaiKey ? lazyClient(() => new OpenAI({ apiKey: openaiKey })) : null;
+  groqClient   = groqKey   ? lazyClient(() => new OpenAI({ apiKey: groqKey, baseURL: GROQ_BASE_URL })) : null;
 }
 function providerReady(p: AIProvider): boolean {
   return p === "openai" ? !!openaiClient : p === "groq" ? !!groqClient : !!geminiClient;
@@ -659,7 +756,6 @@ function aiError(err: any): { status: number; message: string } {
 
 // ── Auth constants ────────────────────────────────────────────────────────────
 const JWT_SECRET = process.env.JWT_SECRET || "ic-dev-secret-change-in-production";
-const SALT_ROUNDS = 10;
 const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || "";
 
 // ── Cloudflare Turnstile (bot/spam protection) ────────────────────────────────
@@ -1257,7 +1353,7 @@ app.get("/api/health", (_req, res) => {
 // ── Auth endpoints ────────────────────────────────────────────────────────────
 
 app.post("/api/auth/register", validate(RegisterSchema), async (req: any, res) => {
-  if (!bcrypt || !jwt) return res.status(503).json({ error: "Auth packages not installed." });
+  if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
   const { displayName, email, password, interests, turnstileToken } = req.validated as z.infer<typeof RegisterSchema>;
 
   if (!(await verifyTurnstile(turnstileToken, req.ip))) {
@@ -1269,7 +1365,7 @@ app.post("/api/auth/register", validate(RegisterSchema), async (req: any, res) =
 
   const id           = "user_" + Date.now() + "_" + Math.random().toString(36).slice(2, 7);
   const handle       = generateHandle(displayName, id);
-  const passwordHash = await bcrypt.hash(password, SALT_ROUNDS);
+  const passwordHash = await hashPassword(password);
   const avatar       = `https://ui-avatars.com/api/?name=${encodeURIComponent(displayName)}&background=3D5A3E&color=fff&size=100`;
 
   const newUser = await createUser({ id, email, passwordHash, displayName, handle, avatar, interests });
@@ -1280,14 +1376,19 @@ app.post("/api/auth/register", validate(RegisterSchema), async (req: any, res) =
 });
 
 app.post("/api/auth/login", validate(LoginSchema), async (req: any, res) => {
-  if (!bcrypt || !jwt) return res.status(503).json({ error: "Auth packages not installed." });
+  if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
   const { email, password } = req.validated as z.infer<typeof LoginSchema>;
 
   const user = await getUserByEmail(email);
   if (!user) return res.status(401).json({ error: "Invalid email or password" });
 
-  const match = await bcrypt.compare(password, user.passwordHash);
+  const match = await verifyPassword(password, user.passwordHash);
   if (!match) return res.status(401).json({ error: "Invalid email or password" });
+  // Upgrade old bcrypt hashes to PBKDF2 (bcrypt can't run on Workers' CPU budget).
+  if (needsRehash(user.passwordHash)) {
+    try { await updateUser(user.id, { passwordHash: await hashPassword(password) }); }
+    catch (e: any) { console.warn("[auth] rehash failed:", e?.message); }
+  }
 
   res.json({ token: signToken(user.id, user.tokenVersion), user: sanitiseUser(user) });
 });
@@ -1314,7 +1415,7 @@ app.post("/api/auth/forgot-password", validate(ForgotPasswordSchema), async (req
 // Change password for the logged-in user. Bumps token_version (invalidating
 // other sessions) and returns a fresh token so the current session stays valid.
 app.post("/api/auth/change-password", authMiddleware, validate(ChangePasswordSchema), async (req: any, res) => {
-  if (!bcrypt || !jwt) return res.status(503).json({ error: "Auth packages not installed." });
+  if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
   const { currentPassword, newPassword } = req.validated as z.infer<typeof ChangePasswordSchema>;
 
   const user = await getUserById(req.userId);
@@ -1324,11 +1425,11 @@ app.post("/api/auth/change-password", authMiddleware, validate(ChangePasswordSch
   // password without supplying a current one. Everyone else must verify it.
   const hasPassword = !!user.passwordHash;
   if (hasPassword) {
-    const match = await bcrypt.compare(currentPassword, user.passwordHash);
+    const match = await verifyPassword(currentPassword, user.passwordHash);
     if (!match) return res.status(401).json({ error: "Current password is incorrect" });
   }
 
-  const passwordHash = await bcrypt.hash(newPassword, SALT_ROUNDS);
+  const passwordHash = await hashPassword(newPassword);
   const nextVersion  = (user.tokenVersion ?? 0) + 1;
   await updateUser(user.id, { passwordHash, tokenVersion: nextVersion });
 
@@ -1364,7 +1465,7 @@ app.post("/api/auth/resend-verification", authMiddleware, async (req: any, res) 
 
 app.post("/api/auth/google", async (req, res) => {
   if (!jwt) return res.status(503).json({ error: "Auth packages not installed." });
-  if (!googleClient || !GOOGLE_CLIENT_ID) {
+  if (!GOOGLE_CLIENT_ID) {
     return res.status(503).json({ error: "Google sign-in is not configured on the server." });
   }
   const { credential } = req.body;
@@ -1373,11 +1474,7 @@ app.post("/api/auth/google", async (req, res) => {
   try {
     // Cryptographically verify the ID token: checks Google's signature, that the
     // token was issued for OUR client (audience), the issuer, and expiry.
-    const ticket = await googleClient.verifyIdToken({
-      idToken: credential,
-      audience: GOOGLE_CLIENT_ID,
-    });
-    const payload = ticket.getPayload();
+    const payload = await verifyGoogleIdToken(credential, GOOGLE_CLIENT_ID);
     if (!payload || !payload.email) {
       return res.status(400).json({ error: "Could not verify Google account" });
     }
@@ -1745,12 +1842,17 @@ app.get("/api/user/:handle/quotes", async (req, res) => {
 
 app.get("/api/authors", async (req, res) => {
   const allQuotes = await getPublishedSnapshot();
-  const names = Array.from(new Set(allQuotes.map((q) => q.author))).sort();
+  // One pass over the quotes and a map lookup per author (was authors × quotes,
+  // ~6.5M comparisons — 100-200 ms of CPU, far over the Workers 10 ms budget).
+  const counts = new Map<string, number>();
+  for (const q of allQuotes) counts.set(q.author, (counts.get(q.author) || 0) + 1);
+  const names = Array.from(counts.keys()).sort();
   const dbAuthors = await getAllAuthors();
+  const bySlug = new Map(dbAuthors.map((a) => [a.slug, a]));
   const result = names.map(name => {
     const slug     = authorSlug(name);
-    const existing = dbAuthors.find(a => a.slug === slug);
-    const quoteCount = allQuotes.filter((q) => q.author === name).length;
+    const existing = bySlug.get(slug);
+    const quoteCount = counts.get(name) || 0;
     return existing
       ? { ...existing, quoteCount }
       : { id: slug, slug, name, bio: "", quoteCount, autoGenerated: false };
@@ -1801,20 +1903,27 @@ app.post("/api/author/:slug/regenerate", adminMiddleware, async (req: any, res) 
 
 // ── Quotes endpoints ──────────────────────────────────────────────────────────
 
+const facetsCache = new WeakMap<object, any>();
 app.get("/api/quotes/facets", async (_req, res) => {
   recordEndpointDbRead("/api/quotes/facets");
   try {
     const all = await getPublishedSnapshot();
-    const sourceTypeCounts: Record<string, number> = {};
-    const categoryCounts: Record<string, number> = {};
-    for (const q of all) {
-      const st = q.sourceType ?? "book";
-      sourceTypeCounts[st] = (sourceTypeCounts[st] || 0) + 1;
-      categoryCounts[q.category] = (categoryCounts[q.category] || 0) + 1;
+    // Same answer until the snapshot changes — compute once per snapshot.
+    let facets = facetsCache.get(all);
+    if (!facets) {
+      const sourceTypeCounts: Record<string, number> = {};
+      const categoryCounts: Record<string, number> = {};
+      for (const q of all) {
+        const st = q.sourceType ?? "book";
+        sourceTypeCounts[st] = (sourceTypeCounts[st] || 0) + 1;
+        categoryCounts[q.category] = (categoryCounts[q.category] || 0) + 1;
+      }
+      const topTags = (await getPublishedTagsIndex()).slice(0, 30);
+      facets = { sourceTypeCounts, categoryCounts, topTags, total: all.length };
+      facetsCache.set(all, facets);
     }
-    const topTags = buildTagsIndex(all).slice(0, 30);
     res.setHeader("Cache-Control", "public, max-age=300, stale-while-revalidate=3600");
-    res.json({ sourceTypeCounts, categoryCounts, topTags, total: all.length });
+    res.json(facets);
   } catch (e: any) {
     console.error("[facets] snapshot read failed:", e?.message);
     res.status(500).json({ error: "Failed to load facets" });
@@ -1897,18 +2006,21 @@ function shouldCountView(ip: string, quoteId: string): boolean {
   const now = Date.now();
   const expiry = recentViews.get(key);
   if (expiry && expiry > now) return false;
+  if (IS_WORKER && recentViews.size > 5000) pruneRecentViews();
   recentViews.set(key, now + VIEW_DEDUP_WINDOW_MS);
   return true;
 }
 
 // Sweep expired keys so the map can't grow unbounded on a long-lived process.
 // unref() so this timer never keeps the process alive on shutdown.
-setInterval(() => {
+// Workers forbid timers outside a request; there the map is pruned lazily.
+function pruneRecentViews() {
   const now = Date.now();
   for (const [key, expiry] of recentViews) {
     if (expiry <= now) recentViews.delete(key);
   }
-}, 10 * 60_000).unref();
+}
+if (!IS_WORKER) setInterval(pruneRecentViews, 10 * 60_000).unref();
 
 app.get("/api/quotes/:slugOrId", async (req, res) => {
   const { slugOrId } = req.params;
@@ -2320,6 +2432,7 @@ app.get("/api/admin/egress-stats", adminMiddleware, async (_req, res) => {
   const statusCounts = await getRuntimeQuoteStatusCounts();
   res.json({
     ...getEgressMetrics(),
+    freeTierUsage: getUsage(),
     quoteStatusCounts: statusCounts,
     verificationGuide: "See EGRESS-VERIFICATION.md",
   });
@@ -2540,6 +2653,9 @@ app.get("/api/admin/social-content/:quoteId", adminMiddleware, async (req, res) 
 app.post("/api/admin/social-content/:quoteId", adminMiddleware, validate(SocialContentSchema), async (req: any, res) => {
   const { context, authorLine, authorBio, counterpoint } = req.validated as z.infer<typeof SocialContentSchema>;
   const row = await upsertSocialContent(req.params.quoteId, { context, authorLine, authorBio, counterpoint });
+  // Cards 2–4 are drawn from this bundle — drop the CDN's old copies.
+  const q: any = await resolvePublishedQuote(req.params.quoteId).catch(() => null);
+  if (q?.slug) purgeQuotes([q.slug]);
   res.status(201).json({ item: row });
 });
 
@@ -2939,12 +3055,18 @@ async function runAIBatch(maxQuotes: number, { ignoreDailyBudget = false } = {})
   }
 }
 
-if (AI_BATCH_PER_DAY > 0) {
-  setInterval(() => {
-    runAIBatch(1)
-      .then((r: any) => { batchState.lastResult = JSON.stringify(r); if (r.done) console.log(`[ai-batch] generated ${r.done}`); })
-      .catch((e) => console.warn("[ai-batch] error:", e?.message));
-  }, AI_BATCH_TICK_MS).unref?.();
+/** One AI batch tick. Node runs it on a timer; Workers run it from a Cron Trigger. */
+export async function aiBatchTick() {
+  if (AI_BATCH_PER_DAY <= 0) return;
+  try {
+    const r: any = await runAIBatch(1);
+    batchState.lastResult = JSON.stringify(r);
+    if (r.done) console.log(`[ai-batch] generated ${r.done}`);
+  } catch (e: any) { console.warn("[ai-batch] error:", e?.message); }
+}
+
+if (AI_BATCH_PER_DAY > 0 && !IS_WORKER) {
+  setInterval(() => { aiBatchTick(); }, AI_BATCH_TICK_MS).unref?.();
 }
 
 // Status + manual run from the admin (or a scheduled ping).
@@ -3176,7 +3298,23 @@ app.get("/api/anatomies/ids", async (_req, res) => {
 const OG_W = 1200; const OG_H = 630;
 const OG_BG_DARK = "#0F1F10"; const OG_BG_CREAM = "#FBF9F6";
 const OG_GREEN = "#3D5A3E"; const OG_ACCENT = "#7FAF82"; const OG_STONE = "#9A948C";
-const ogCache = new Map<string, Buffer>();
+// Bounded LRU. It used to be an unbounded Map: a bot walking every quote's
+// preview image (7.7k × ~55 KB ≈ 420 MB) could push a 512 MB instance into OOM.
+// The CDN is the real cache now; this only absorbs bursts between edge misses.
+const OG_CACHE_MAX = Number(process.env.OG_CACHE_MAX ?? 200);
+class LruBuffers extends Map<string, Buffer> {
+  get(k: string) {
+    const v = super.get(k);
+    if (v !== undefined) { super.delete(k); super.set(k, v); }
+    return v;
+  }
+  set(k: string, v: Buffer) {
+    super.delete(k); super.set(k, v);
+    while (this.size > OG_CACHE_MAX) this.delete(this.keys().next().value as string);
+    return this;
+  }
+}
+const ogCache = new LruBuffers();
 
 function ogWrap(ctx: any, text: string, maxW: number): string[] {
   const words = text.split(" "); const lines: string[] = []; let line = "";
@@ -3241,18 +3379,23 @@ function escapeHtml(str: string): string {
 // noindex. Enumerating every user handle in a machine-readable file is a
 // privacy call that shouldn't be made by default.
 
-// Well under the 50,000-URL spec limit, leaving headroom for further imports.
-const SITEMAP_CHUNK = 25_000;
+// Small files (~5k URLs, ~100 KB gzip) so a crawler re-checking one doesn't
+// pull the whole catalogue. File names stay /sitemap-quotes-<n>.xml.
+const SITEMAP_CHUNK = 5_000;
 const SITEMAP_CACHE_TTL_MS = 3_600_000;
 
 const STATIC_SITEMAP_PATHS = ["/", "/explore", "/about", "/terms", "/privacy"];
 
 let sitemapCache: { xml: Map<string, string>; expiresAt: number } | null = null;
 
-function urlSet(locs: string[]): string {
+type SitemapEntry = string | { loc: string; lastmod?: string };
+function urlSet(entries: SitemapEntry[]): string {
   return `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
-    locs.map(l => `  <url><loc>${escapeHtml(l)}</loc></url>`).join("\n") +
+    entries.map(e => {
+      const { loc, lastmod } = typeof e === "string" ? { loc: e, lastmod: undefined } : e;
+      return `  <url><loc>${escapeHtml(loc)}</loc>${lastmod ? `<lastmod>${lastmod}</lastmod>` : ""}</url>`;
+    }).join("\n") +
     `\n</urlset>\n`;
 }
 
@@ -3269,12 +3412,12 @@ async function buildSitemaps(): Promise<Map<string, string>> {
 
   files.set("/sitemap-pages.xml", urlSet(STATIC_SITEMAP_PATHS.map(p => `${SITE_URL}${p}`)));
 
-  const quoteChunks: string[][] = [];
+  const quoteChunks: SitemapEntry[][] = [];
+  const chunkLastmod: string[] = [];
   for (let i = 0; i < quotes.length; i += SITEMAP_CHUNK) {
-    quoteChunks.push(
-      quotes.slice(i, i + SITEMAP_CHUNK)
-        .map(q => `${SITE_URL}/q/${encodeURIComponent(q.slug)}`)
-    );
+    const slice = quotes.slice(i, i + SITEMAP_CHUNK);
+    quoteChunks.push(slice.map((q: any) => ({ loc: `${SITE_URL}/q/${encodeURIComponent(q.slug)}`, lastmod: q.createdAt })));
+    chunkLastmod.push(slice.reduce((m: string, q: any) => (q.createdAt && q.createdAt > m ? q.createdAt : m), ""));
   }
   // Always emit at least one quotes file so the index never points at nothing.
   if (!quoteChunks.length) quoteChunks.push([]);
@@ -3294,7 +3437,11 @@ async function buildSitemaps(): Promise<Map<string, string>> {
   files.set("/sitemap.xml",
     `<?xml version="1.0" encoding="UTF-8"?>\n` +
     `<sitemapindex xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n` +
-    childPaths.map(p => `  <sitemap><loc>${escapeHtml(SITE_URL + p)}</loc></sitemap>`).join("\n") +
+    childPaths.map(p => {
+      const m = /^\/sitemap-quotes-(\d+)\.xml$/.exec(p);
+      const lm = m ? chunkLastmod[Number(m[1])] : "";
+      return `  <sitemap><loc>${escapeHtml(SITE_URL + p)}</loc>${lm ? `<lastmod>${lm}</lastmod>` : ""}</sitemap>`;
+    }).join("\n") +
     `\n</sitemapindex>\n`
   );
 
@@ -3308,7 +3455,7 @@ app.get(/^\/sitemap(?:-[a-z]+(?:-\d+)?)?\.xml$/, async (req, res) => {
     const xml = files.get(req.path);
     if (!xml) return res.status(404).type("text/plain").send("Not found");
     res.type("application/xml");
-    res.setHeader("Cache-Control", "public, max-age=3600");
+    res.setHeader("Cache-Control", "public, max-age=3600, s-maxage=86400");
     res.send(xml);
   } catch (e: any) {
     console.error("[sitemap] build failed:", e?.message);
@@ -3316,10 +3463,29 @@ app.get(/^\/sitemap(?:-[a-z]+(?:-\d+)?)?\.xml$/, async (req, res) => {
   }
 });
 
+// Allowed (owner's call), but asked to crawl slowly.
+const AI_CRAWLERS = [
+  "GPTBot", "ChatGPT-User", "OAI-SearchBot", "ClaudeBot", "Claude-Web", "anthropic-ai",
+  "CCBot", "Google-Extended", "Applebot-Extended", "PerplexityBot", "Bytespider",
+  "Amazonbot", "meta-externalagent", "FacebookBot", "cohere-ai", "Diffbot",
+  "ImagesiftBot", "Omgilibot", "Timpibot", "YouBot",
+];
+
 app.get("/robots.txt", (_req, res) => {
   res.type("text/plain");
   res.setHeader("Cache-Control", "public, max-age=86400");
   res.send([
+    "# AI crawlers are welcome, but slowly: bursts of ~120 MB/hour exhausted",
+    "# the free hosting bandwidth in Dec 2026. (Not all bots honour Crawl-delay;",
+    "# the CDN cache and a per-IP rate limit back this up.)",
+    ...AI_CRAWLERS.map((ua) => `User-agent: ${ua}`),
+    "Crawl-delay: 10",
+    "Allow: /",
+    "Disallow: /control",
+    "Disallow: /me",
+    "Disallow: /api/",
+    "Allow: /api/og/",
+    "",
     "User-agent: *",
     "Allow: /",
     "",
@@ -3385,11 +3551,17 @@ function injectMetaTags(html: string, meta: MetaTags): string {
 // meta tags baked in server-side, for /q/:slug, /author/:slug and /tag/:tag.
 // Must be registered before the SPA's catch-all (express.static fallback /
 // vite's "spa" middleware) so they take priority for these paths.
+// Public HTML is the same shell for everyone (personalisation happens client-
+// side), so a CDN may keep it for a day. Purged per quote via Cache-Tag.
+const PUBLIC_HTML_CACHE = "public, max-age=300, s-maxage=86400, stale-while-revalidate=604800";
+
 function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>) {
   app.get("/q/:slug", async (req, res, next) => {
     try {
       const quote = await resolvePublishedQuote(req.params.slug);
       if (!quote) return next();
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
+      res.setHeader("Cache-Tag", quoteCacheTag(quote.slug));
       const shortText = quote.text.length > 120 ? quote.text.slice(0, 118) + "…" : quote.text;
       const html = await renderShell(req.originalUrl);
       res.send(injectMetaTags(html, {
@@ -3404,6 +3576,7 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
 
   app.get("/author/:slug", async (req, res, next) => {
     try {
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
       const slug   = req.params.slug;
       const author = await getAuthorBySlug(slug);
       const all    = await getPublishedSnapshot();
@@ -3423,6 +3596,7 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
 
   app.get("/tag/:tag", async (req, res, next) => {
     try {
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
       const tag = decodeURIComponent(req.params.tag);
       const html = await renderShell(req.originalUrl);
       res.send(injectMetaTags(html, {
@@ -3586,23 +3760,71 @@ function buildDefaultOg(): Buffer {
   return canvas.toBuffer("image/png");
 }
 
-function sendOg(res: any, buf: Buffer, cacheKey: string) {
+// Browsers keep an image for a day; the CDN (s-maxage) keeps it for a year and
+// is purged by Cache-Tag when the quote changes (see cdn-purge.ts), so each
+// card is rendered roughly once instead of on every crawler hit.
+const OG_CACHE_CONTROL = "public, max-age=86400, s-maxage=31536000, stale-while-revalidate=86400";
+function sendPng(res: any, buf: Buffer, cacheTag?: string) {
+  res.setHeader("Content-Type", "image/png");
+  res.setHeader("Cache-Control", OG_CACHE_CONTROL);
+  if (cacheTag) res.setHeader("Cache-Tag", cacheTag);
+  res.send(buf);
+}
+function sendOg(res: any, buf: Buffer, cacheKey: string, cacheTag?: string) {
   if (!buf.length) return res.status(404).json({ error: "Canvas not available" });
   ogCache.set(cacheKey, buf);
-  res.setHeader("Content-Type", "image/png");
-  res.setHeader("Cache-Control", "public, max-age=86400, stale-while-revalidate=3600");
-  res.send(buf);
+  sendPng(res, buf, cacheTag);
+}
+
+// ── Workers: serve pre-rendered PNGs ─────────────────────────────────────────
+// @napi-rs/canvas is native and can't run on Workers, and drawing a card would
+// blow the free plan's 10 ms CPU budget anyway. The deploy job renders every
+// image with the code below (on Node) into static files; here we just look
+// them up. Unknown images fall back to the default preview with a short TTL.
+let workerFetchAsset: ((path: string) => Promise<Response>) | null = null;
+if (IS_WORKER) {
+  app.get("/api/og/:kind/:id?", async (req, res, next) => {
+    if (createCanvas || !workerFetchAsset) return next();
+    const kind = req.params.kind;
+    const id = req.params.id;
+    let assetPath: string | null;
+    if (kind === "card") {
+      const format = String(req.query.format || "square");
+      const theme  = String(req.query.theme  || "green");
+      const card   = String(req.query.card   || "quote");
+      if (!(format in CARD_FORMATS) || !(theme in CARD_THEMES) || !["quote", "context", "author", "counterpoint"].includes(card)) return next();
+      assetPath = ogAssetPath("card", id, card, format, theme);
+    } else {
+      assetPath = ogAssetPath(kind, id);
+    }
+    if (!assetPath) return next();
+    const tag = kind === "quote" || kind === "card" ? quoteCacheTag(id!) : undefined;
+    let r = await workerFetchAsset(assetPath);
+    if (r.ok) {
+      res.setHeader("Content-Type", "image/png");
+      res.setHeader("Cache-Control", OG_CACHE_CONTROL);
+      if (tag) res.setHeader("Cache-Tag", tag);
+      return res.send(Buffer.from(await r.arrayBuffer()));
+    }
+    // Not rendered yet (new quote since the last deploy, or a card combination
+    // that hasn't been requested before). Show the site preview for now.
+    r = await workerFetchAsset("/og/default.png");
+    if (!r.ok) return res.status(404).json({ error: "Image not rendered yet" });
+    res.setHeader("Content-Type", "image/png");
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.setHeader("X-OG-Fallback", "1");
+    return res.send(Buffer.from(await r.arrayBuffer()));
+  });
 }
 
 app.get("/api/og/quote/:slug", async (req, res) => {
   const cacheKey = `quote:${req.params.slug}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const tag = quoteCacheTag(req.params.slug);
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit, tag);
   const quote = await resolvePublishedQuote(req.params.slug);
   if (!quote) return res.status(404).json({ error: "Quote not found" });
-  try { sendOg(res, await buildQuoteCardPng(quote, "og", "green"), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
+  try { sendOg(res, await buildQuoteCardPng(quote, "og", "green"), cacheKey, tag); } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 // Square / story / portrait social cards, e.g.
@@ -3631,12 +3853,11 @@ app.get("/api/og/card/:slug", async (req, res) => {
     }
   }
   const cacheKey = `card:${req.params.slug}:${card}:${format}:${theme}:${bundle?.updated_at || ""}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const tag = quoteCacheTag(quote.slug);
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit, tag);
   try {
-    if (card === "quote") return sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey);
+    if (card === "quote") return sendOg(res, await buildQuoteCardPng(quote, format, theme), cacheKey, tag);
     let content: TextCardContent | null = null;
     if (card === "context") {
       const ctx = (bundle?.context || quote.context || "").trim();
@@ -3648,27 +3869,23 @@ app.get("/api/og/card/:slug", async (req, res) => {
       if (cp) content = { kicker: "COUNTERPOINT", body: cp, bodyStyle: "serif", bodyItalic: true };
     }
     if (!content) return res.status(404).json({ error: `This quote has no ${card} text yet.` });
-    sendOg(res, await buildTextCardPng(content, format, theme), cacheKey);
+    sendOg(res, await buildTextCardPng(content, format, theme), cacheKey, tag);
   } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/og/tag/:tag", (req, res) => {
   const tag = decodeURIComponent(req.params.tag);
   const cacheKey = `tag:${tag}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit);
   try { sendOg(res, buildTagOg(tag), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
 app.get("/api/og/author/:slug", async (req, res) => {
   const slug     = req.params.slug;
   const cacheKey = `author:${slug}`;
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=86400");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit);
   const author = await getAuthorBySlug(slug);
   const all    = await getPublishedSnapshot();
   const quoteCount = all.filter((q) =>
@@ -3682,10 +3899,8 @@ app.get("/api/og/author/:slug", async (req, res) => {
 
 app.get("/api/og/default", (_req, res) => {
   const cacheKey = "default";
-  if (ogCache.has(cacheKey)) {
-    res.setHeader("Content-Type", "image/png"); res.setHeader("Cache-Control", "public, max-age=604800");
-    return res.send(ogCache.get(cacheKey)!);
-  }
+  const hit = ogCache.get(cacheKey);
+  if (hit) return sendPng(res, hit);
   try { sendOg(res, buildDefaultOg(), cacheKey); } catch (e: any) { res.status(500).json({ error: e.message }); }
 });
 
@@ -3694,7 +3909,6 @@ app.get("/api/og/default", (_req, res) => {
 // Never resets an existing admin's password on a normal boot (so in-dashboard
 // password changes stick) — except when ADMIN_PASSWORD_RESET=true (break-glass).
 async function ensureAdmin() {
-  if (!bcrypt) return;
   if (!ADMIN_EMAIL || !ADMIN_PASSWORD) {
     console.warn("[auth] ADMIN_EMAIL / ADMIN_PASSWORD not set — skipping admin bootstrap.");
     return;
@@ -3705,7 +3919,7 @@ async function ensureAdmin() {
     const updates: any = {};
     if (existing.role !== "admin") updates.role = "admin";
     if (ADMIN_PASSWORD_RESET) {
-      updates.passwordHash = await bcrypt.hash(ADMIN_PASSWORD, SALT_ROUNDS);
+      updates.passwordHash = await hashPassword(ADMIN_PASSWORD);
       updates.tokenVersion = (existing.tokenVersion ?? 0) + 1;
     }
     if (Object.keys(updates).length) {
@@ -3717,7 +3931,7 @@ async function ensureAdmin() {
     return;
   }
 
-  const hash = await bcrypt.hash(ADMIN_PASSWORD, SALT_ROUNDS);
+  const hash = await hashPassword(ADMIN_PASSWORD);
 
   // Migrate the legacy seeded admin (admin@invertedcomma.com) if present.
   const legacy = await getUserByEmail(LEGACY_ADMIN_EMAIL);
@@ -3751,11 +3965,77 @@ async function ensureAdmin() {
 // Express 4 doesn't catch rejections from async route handlers, so a single
 // failed DB query would otherwise take the whole process down. Log loudly and
 // stay alive — one bad request must never kill the server for everyone.
-process.on("unhandledRejection", (reason: any) => {
-  console.error("[unhandledRejection]", reason?.message || reason);
-});
+if (!IS_WORKER) {
+  process.on("unhandledRejection", (reason: any) => {
+    console.error("[unhandledRejection]", reason?.message || reason);
+  });
+}
 
-// ── Server startup ────────────────────────────────────────────────────────────
+function registerShellCatchAll(renderShell: (url: string) => Promise<string>) {
+  app.get("*", async (req, res) => {
+    const html = await renderShell(req.originalUrl);
+    res.send(injectMetaTags(html, {
+      title: `${SITE_NAME_META} — Curated Quotes & Dialectics`,
+      url: `${SITE_URL}${req.path}`,
+    }));
+  });
+}
+
+function registerErrorHandler() {
+  // ── Global error handler — must be last ──────────────────────────────────
+  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
+    const status  = err.status || err.statusCode || 500;
+    const message = IS_PROD ? "Internal server error" : (err.message || "Unknown error");
+    res.setHeader("Cache-Control", "no-store"); // never let a CDN keep an error
+    console.error(`[error] ${req.method} ${req.path} →`, err.message);
+    res.status(status).json({ error: message });
+  });
+}
+
+// ── Cloudflare Workers startup ────────────────────────────────────────────────
+// No I/O is allowed outside a request on Workers, so DB setup happens lazily on
+// the first request each isolate serves. Migrations are NOT run here (they run
+// once per deploy from the build step: tools/migrate.mjs).
+let workerInitDone = false;
+let workerInitRunning = false;
+async function workerInit() {
+  if (workerInitDone || workerInitRunning) return;
+  workerInitRunning = true;
+  try {
+    // The deploy build runs the Node server, which already ensures the admin
+    // account; only a break-glass password reset needs it here.
+    if (ADMIN_PASSWORD_RESET) await ensureAdmin();
+    await loadAIConfig();
+    workerInitDone = true;
+  } catch (e: any) {
+    console.error("[worker] init failed:", e?.message);
+  } finally {
+    workerInitRunning = false;
+  }
+}
+
+/** Mount the SPA shell + listen, for the Workers entry (worker/index.ts). */
+export function startWorkerApp(fetchAsset: (path: string) => Promise<Response>) {
+  workerFetchAsset = fetchAsset;
+  let shellHtml: string | null = null;
+  const renderShell = async () => {
+    if (shellHtml === null) {
+      const r = await fetchAsset("/shell.html");
+      if (!r.ok) throw new Error(`shell.html missing (${r.status})`);
+      shellHtml = await r.text();
+    }
+    return shellHtml;
+  };
+  registerSocialMetaRoutes(renderShell);
+  registerShellCatchAll(renderShell);
+  registerErrorHandler();
+  app.listen(3000);
+}
+
+/** Wrap a request so the isolate's one-time init runs first. */
+export async function ensureWorkerInit() { await workerInit(); }
+
+// ── Server startup (Node) ─────────────────────────────────────────────────────
 async function startServer() {
   // Connect to database + apply idempotent migrations. In production this must
   // succeed; in dev we tolerate an unreachable DB so the SPA and code-backed
@@ -3767,6 +4047,7 @@ async function startServer() {
     await ensureAdmin();
     // Load the admin-set AI provider/keys (overrides env defaults).
     await loadAIConfig();
+    startUsageMonitor(ADMIN_EMAIL);
   } catch (err: any) {
     if (IS_PROD) throw err;
     console.warn(`[db] Unavailable — starting in DB-less dev mode. DB-backed routes will fail. (${err?.message})`);
@@ -3775,6 +4056,7 @@ async function startServer() {
   let renderShell: (url: string) => Promise<string>;
 
   if (process.env.NODE_ENV !== "production") {
+    const { createServer: createViteServer } = await import("vite");
     const vite = await createViteServer({ server: { middlewareMode: true }, appType: "spa" });
     renderShell = async (url) => {
       const raw = fs.readFileSync(path.join(process.cwd(), "index.html"), "utf-8");
@@ -3790,27 +4072,27 @@ async function startServer() {
     registerSocialMetaRoutes(renderShell);
     // index: false — let the catch-all below inject meta tags into "/" too,
     // instead of express.static serving dist/index.html as-is.
-    app.use(express.static(distPath, { index: false }));
-    app.get("*", async (req, res) => {
-      const html = await renderShell(req.originalUrl);
-      res.send(injectMetaTags(html, {
-        title: `${SITE_NAME_META} — Curated Quotes & Dialectics`,
-        url: `${SITE_URL}${req.path}`,
-      }));
-    });
+    app.use(express.static(distPath, {
+      index: false,
+      // Vite's /assets/* files are content-hashed, so they can be cached
+      // forever. Everything else (favicons, brand PNGs) gets a day. Before
+      // this, all of it was max-age=0 and revalidated on every page view.
+      setHeaders(res, filePath) {
+        if (filePath.includes(`${path.sep}assets${path.sep}`)) {
+          res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        } else {
+          res.setHeader("Cache-Control", "public, max-age=86400");
+        }
+      },
+    }));
+    registerShellCatchAll(renderShell);
   }
 
-  // ── Global error handler — must be last ──────────────────────────────────
-  app.use((err: any, req: express.Request, res: express.Response, _next: express.NextFunction) => {
-    const status  = err.status || err.statusCode || 500;
-    const message = IS_PROD ? "Internal server error" : (err.message || "Unknown error");
-    console.error(`[error] ${req.method} ${req.path} →`, err.message);
-    res.status(status).json({ error: message });
-  });
+  registerErrorHandler();
 
   app.listen(PORT, "0.0.0.0", () => {
     console.log(`[invertedcomma] server running on http://localhost:${PORT}`);
   });
 }
 
-startServer();
+if (!IS_WORKER) startServer();

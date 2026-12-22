@@ -29,3 +29,8 @@ TASKS.md
 EGRESS-HANDOFF.md
 *HANDOFF*.md
 *SUMMARY*.md
+
+# Cloudflare Workers
+.dev.vars
+.wrangler/
+dist-worker/

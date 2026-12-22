@@ -1,0 +1,226 @@
+# Builds and deploys invertedcomma.com to Cloudflare Workers (free plan).
+#
+# Runs on: a push to main, a manual run, a nightly refresh, and
+# "content-changed" (sent by the Worker after an admin edits quotes, so the
+# bundled snapshot and pre-rendered images catch up within a few minutes).
+#
+# Build steps that need Node + the native canvas module (snapshot export,
+# DB migrations, OG image rendering) run here, not on Cloudflare.
+#
+# Repository secrets used:
+#   CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID       — deploy
+#   DATABASE_URL                                      — build + Worker
+#   JWT_SECRET, ADMIN_EMAIL, ADMIN_PASSWORD           — Worker
+#   optional: GEMINI_API_KEY, OPENAI_API_KEY, GROQ_API_KEY, RESEND_API_KEY,
+#     EMAIL_FROM, GOOGLE_CLIENT_ID, TURNSTILE_SECRET_KEY, CLOUDFLARE_ZONE_ID,
+#     CLOUDFLARE_PURGE_TOKEN, GITHUB_DISPATCH_TOKEN
+name: Deploy to Cloudflare Workers
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  repository_dispatch:
+    types: [content-changed]
+  schedule:
+    - cron: "30 21 * * *" # 03:00 IST — picks up like/bookmark counts and author totals
+
+concurrency:
+  group: deploy-worker
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      DATABASE_URL: ${{ secrets.DATABASE_URL }}
+      NODE_ENV: production
+    steps:
+      - name: Check required secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: |
+          missing=""
+          for v in CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID DATABASE_URL JWT_SECRET; do
+            [ -n "${!v}" ] || missing="$missing $v"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing (Settings → Secrets and variables → Actions). See docs/CLOUDFLARE-WORKERS.md."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - run: npm ci
+
+      # Keep rendered images between runs so only changed quotes are redrawn.
+      - name: Restore rendered OG images
+        uses: actions/cache@v4
+        with:
+          path: |
+            dist-worker/assets/og
+            dist-worker/og-manifest.json
+          key: og-${{ github.run_id }}
+          restore-keys: og-
+
+      # Vite build + Node server bundle + snapshot export, then start the Node
+      # server (applies DB migrations) to render every OG image.
+      - name: Build
+        run: npm run build:worker
+        env:
+          ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          EXPORT_REQUIRE_FULL: "1"
+          # Baked into the React build (Google sign-in button, Turnstile widget).
+          VITE_GOOGLE_CLIENT_ID: ${{ secrets.VITE_GOOGLE_CLIENT_ID }}
+          VITE_TURNSTILE_SITE_KEY: ${{ secrets.VITE_TURNSTILE_SITE_KEY }}
+
+      # Worker secrets: everything set in the repo, empty ones skipped. Runs before
+      # the deploy: the Worker can't start without DATABASE_URL. (On the very first
+      # run this also creates the Worker.)
+      - name: Upload Worker secrets
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          S_DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          S_JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          S_ADMIN_EMAIL: ${{ secrets.ADMIN_EMAIL }}
+          S_ADMIN_PASSWORD: ${{ secrets.ADMIN_PASSWORD }}
+          S_GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          S_OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          S_GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          S_RESEND_API_KEY: ${{ secrets.RESEND_API_KEY }}
+          S_EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          S_GOOGLE_CLIENT_ID: ${{ secrets.GOOGLE_CLIENT_ID }}
+          S_TURNSTILE_SECRET_KEY: ${{ secrets.TURNSTILE_SECRET_KEY }}
+          S_SITE_URL: ${{ secrets.SITE_URL }}
+          S_CLOUDFLARE_ZONE_ID: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          # The app's cache-purge token (Zone → Cache Purge), separate from the deploy token.
+          S_CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_PURGE_TOKEN }}
+          S_GITHUB_DISPATCH_TOKEN: ${{ secrets.GITHUB_DISPATCH_TOKEN }}
+        run: |
+          node -e '
+            const out = {};
+            for (const [k, v] of Object.entries(process.env)) if (k.startsWith("S_") && v) out[k.slice(2)] = v;
+            require("fs").writeFileSync("/tmp/worker-secrets.json", JSON.stringify(out));
+            console.log("secrets:", Object.keys(out).join(", "));
+          '
+          npx wrangler secret bulk /tmp/worker-secrets.json
+          rm -f /tmp/worker-secrets.json
+
+      # Hyperdrive (free: 100k queries/day) keeps warm, pooled connections to
+      # Neon next to the Worker, so a request doesn't open its own TLS
+      # connection — less CPU and much lower latency. Best effort: needs the
+      # API token to have "Hyperdrive: Edit"; without it the Worker connects
+      # to Neon directly, as before.
+      - name: Hyperdrive (optional)
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          api="https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/hyperdrive/configs"
+          auth="Authorization: Bearer $CLOUDFLARE_API_TOKEN"
+          id=$(curl -s -H "$auth" "$api" | jq -r '.result[]? | select(.name=="invertedcomma-neon") | .id' | head -1)
+          if [ -z "$id" ]; then
+            body=$(node -e '
+              const u = new URL(process.env.DATABASE_URL);
+              console.log(JSON.stringify({
+                name: "invertedcomma-neon",
+                origin: { scheme: "postgres", host: u.hostname, port: Number(u.port || 5432),
+                          database: u.pathname.slice(1), user: decodeURIComponent(u.username),
+                          password: decodeURIComponent(u.password) },
+                caching: { disabled: true },
+              }));')
+            resp=$(curl -s -X POST -H "$auth" -H "Content-Type: application/json" "$api" --data "$body")
+            id=$(echo "$resp" | jq -r '.result.id // empty')
+            [ -n "$id" ] || { echo "::warning::Hyperdrive not set up (token may lack Hyperdrive: Edit) — connecting to Neon directly. $(echo "$resp" | jq -c '.errors')"; exit 0; }
+          fi
+          echo "Hyperdrive config found"
+          sed -i "s#  \"observability\": { \"enabled\": true },#  \"observability\": { \"enabled\": true },\n  \"hyperdrive\": [{ \"binding\": \"HYPERDRIVE\", \"id\": \"$id\" }],#" wrangler.jsonc
+
+      - name: Deploy
+        id: deploy
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set -o pipefail
+          npx wrangler deploy | tee /tmp/deploy.log
+          url=$(grep -oE "https://[a-z0-9.-]+\.workers\.dev" /tmp/deploy.log | head -1)
+          echo "deployment-url=$url" >> "$GITHUB_OUTPUT"
+
+      # Quick check that the main routes answer on the deployed Worker.
+      - name: Smoke test
+        env:
+          URL: ${{ steps.deploy.outputs.deployment-url }}
+        run: |
+          [ -n "$URL" ] || { echo "::error::No workers.dev URL in the deploy output"; exit 1; }
+          echo "Deployed to $URL"
+          sleep 5
+          fail=0
+          for p in /api/health / /control /sitemap.xml /robots.txt "/api/quotes?limit=1" /api/og/default; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$URL$p")
+            echo "$code $p"; [ "$code" = "200" ] || fail=1
+          done
+          slug=$(curl -s "$URL/api/quotes?limit=1" | python3 -c 'import sys,json; q=json.load(sys.stdin)["quotes"]; print(q[0]["slug"] if q else "")')
+          if [ -n "$slug" ]; then
+            for p in "/q/$slug" "/api/og/quote/$slug" "/api/og/card/$slug?format=square&theme=green"; do
+              code=$(curl -s -o /dev/null -w "%{http_code}" "$URL$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
+            done
+          fi
+          # The browser sends an Origin header on API calls; the API must accept
+          # this host's own origin (EXTRA_ALLOWED_ORIGINS) and refuse others.
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$URL/api/auth/login" -H "Origin: $URL" -H "Content-Type: application/json" -d '{"email":"nobody@example.com","password":"wrong-password"}')
+          echo "$code login from own origin (expect 401)"; [ "$code" = "401" ] || fail=1
+          code=$(curl -s -o /dev/null -w "%{http_code}" -X POST "$URL/api/auth/login" -H "Origin: https://evil.example.com" -H "Content-Type: application/json" -d '{}')
+          echo "$code login from another origin (expect 403)"; [ "$code" = "403" ] || fail=1
+          exit $fail
+
+      # The live site, after the deploy (and after the cache purge below on the
+      # next run). Checks the apex redirect and that the edge cache answers.
+      - name: Smoke test (live domain)
+        run: |
+          P=https://www.invertedcomma.com
+          fail=0
+          # Cloudflare's bot protection may challenge requests from CI runners
+          # (403 + cf-mitigated). That's the zone's security settings working, not
+          # the app failing, so the live check is skipped in that case.
+          h=$(curl -s -D - -o /tmp/body "$P/api/health")
+          echo "$h" | grep -iE "^(HTTP|server|cf-mitigated|cf-ray|x-edge-cache)" | tr -d '\r'
+          if echo "$h" | grep -qi '^cf-mitigated'; then
+            echo "::warning::Live domain challenged CI traffic (Cloudflare bot protection) — skipping live checks."
+            exit 0
+          fi
+          for p in /api/health / /control /sitemap.xml /robots.txt "/api/quotes?limit=1" /api/og/default; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$P$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
+          done
+          slug=$(curl -s "$P/api/quotes?limit=1" | python3 -c 'import sys,json; q=json.load(sys.stdin)["quotes"]; print(q[0]["slug"] if q else "")')
+          for p in "/q/$slug" "/api/og/quote/$slug"; do
+            code=$(curl -s -o /dev/null -w "%{http_code}" "$P$p"); echo "$code $p"; [ "$code" = "200" ] || fail=1
+          done
+          loc=$(curl -s -o /dev/null -w "%{http_code} %{redirect_url}" "https://invertedcomma.com/q/$slug"); echo "apex → $loc"
+          case "$loc" in "301 https://www.invertedcomma.com/q/$slug") ;; *) fail=1;; esac
+          curl -s -o /dev/null "$P/q/$slug"; sleep 2
+          echo "edge cache on repeat: $(curl -s -D - -o /dev/null "$P/q/$slug" | grep -i '^x-edge-cache' | tr -d '\r' || echo MISS)"
+          exit $fail
+
+      # New snapshot and images went out with this deploy; drop the old ones from
+      # the edge (pages, API lists and images are edge-cached by the Worker).
+      - name: Purge cached images
+        if: env.ZONE != '' && env.PURGE != ''
+        env:
+          ZONE: ${{ secrets.CLOUDFLARE_ZONE_ID }}
+          PURGE: ${{ secrets.CLOUDFLARE_PURGE_TOKEN }}
+        run: |
+          curl -sS -X POST "https://api.cloudflare.com/client/v4/zones/$ZONE/purge_cache" \
+            -H "Authorization: Bearer $PURGE" -H "Content-Type: application/json" \
+            --data '{"purge_everything":true}'

@@ -35,6 +35,8 @@ function normalizeDbRow(r) {
     likes: r.likes ?? 0,
     bookmarks: r.bookmarks ?? 0,
     status: r.status ?? "published",
+    // Day precision is all the sitemap's <lastmod> needs.
+    createdAt: r.created_at ? new Date(r.created_at).toISOString().slice(0, 10) : undefined,
   };
 }
 
@@ -78,10 +80,21 @@ async function main() {
     ssl: /localhost|127\.0\.0\.1/.test(process.env.DATABASE_URL)
       ? false
       : { rejectUnauthorized: false },
-    connectionTimeoutMillis: 5_000,
+    // Neon may be waking from auto-suspend; give it time and retry.
+    connectionTimeoutMillis: 20_000,
   });
+  const queryWithRetry = async (sql, tries = 4) => {
+    for (let i = 1; ; i++) {
+      try { return await pool.query(sql); }
+      catch (e) {
+        if (i >= tries) throw e;
+        console.warn(`[export] Neon read attempt ${i} failed (${e?.message}) — retrying…`);
+        await new Promise((r) => setTimeout(r, 3_000 * i));
+      }
+    }
+  };
   try {
-    const { rows } = await pool.query(
+    const { rows } = await queryWithRetry(
       `SELECT ${LIST_COLS} FROM runtime_quotes WHERE status = 'published' ORDER BY created_at DESC`
     );
     runtime = rows.map(normalizeDbRow);
@@ -94,6 +107,12 @@ async function main() {
     );
   } finally {
     await pool.end().catch(() => {});
+  }
+  // The Workers build bundles this snapshot and can't self-heal from Neon
+  // cheaply, so a partial export must fail that build instead of shipping.
+  if (partial && process.env.EXPORT_REQUIRE_FULL === "1") {
+    console.error("[export] FATAL: Neon unreachable and EXPORT_REQUIRE_FULL=1 — not shipping a seed-only snapshot.");
+    process.exit(1);
   }
 
   const seedIds = new Set(seeds.map((q) => q.id));

@@ -36,7 +36,12 @@ export function recordRuntimeQuotesCacheHit() {
   metrics.runtimeQuotesCacheHits++;
 }
 
+// Neon bytes not yet collected by usage-monitor.ts (big reads only).
+let neonBytesPending = 0;
+export function takeNeonBytes(): number { const n = neonBytesPending; neonBytesPending = 0; return n; }
+
 export function recordRuntimeQuotesCacheMiss(rowCount: number, approxBytes: number) {
+  neonBytesPending += approxBytes;
   metrics.runtimeQuotesCacheMisses++;
   metrics.lastCacheRebuild = {
     rowCount,
@@ -50,6 +55,7 @@ export function recordRuntimeQuotesCacheMiss(rowCount: number, approxBytes: numb
 }
 
 export function recordSnapshotRebuild(rowCount: number, approxBytes: number) {
+  neonBytesPending += approxBytes;
   metrics.snapshotRebuilds++;
   metrics.lastCacheRebuild = {
     rowCount,
