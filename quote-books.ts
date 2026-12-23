@@ -3,8 +3,10 @@
  *
  * booksForQuote() returns up to two books for a quote, in this order:
  *   1. BY_ID     — hand-picked books for the site's flagship quotes.
- *   2. BY_AUTHOR — for popular authors: the book named in the quote's source
- *                  if we list it, otherwise their best-known book.
+ *   2. The book the quote is from: a BY_AUTHOR title named in its source, or
+ *                  the source itself when the quote's type is "book".
+ *   3. BY_AUTHOR — for popular or much-visited authors: a well-known book by
+ *                  or about them.
  * Quotes that match neither get no books, and the page shows no card.
  *
  * To add books: extend a list below. Titles are used as an Amazon.in search,
@@ -17,6 +19,7 @@ const AMAZON_IN_TAG = "wwwarchitec00-21";
 
 const MAX_BOOKS = 2;
 
+type BookQuote = Pick<Quote, "id" | "author" | "source" | "sourceType">;
 type Kind = QuoteBook["kind"];
 /** [title, author, kind]. */
 type Entry = [title: string, author: string, kind: Kind];
@@ -152,7 +155,32 @@ const BY_ID: Record<string, Entry[]> = {
   "interview-11": [by("Candide", "Voltaire")],
   "interview-12": [by("The Analects", "Confucius")],
   "interview-14": [about("Einstein: His Life and Universe", "Walter Isaacson")],
+  "interview-13": [by("In His Own Write", "John Lennon")],
   "interview-15": [by("The Communist Manifesto", "Karl Marx and Friedrich Engels")],
+
+  "book-new-14": [by("The Fire Next Time", "James Baldwin")],
+  "s-frida-kahlo-feet": [from("The Diary of Frida Kahlo", "Frida Kahlo"), about("Frida: A Biography of Frida Kahlo", "Hayden Herrera")],
+  "movie-new-2": [["Fight Club", "Chuck Palahniuk", "basis"]],
+  "movie-new-5": [related("Dead Poets Society", "N. H. Kleinbaum")],
+  "movie-new-14": [["The Accidental Billionaires", "Ben Mezrich", "basis"]],
+  "movie-new-16": [["No Country for Old Men", "Cormac McCarthy", "basis"]],
+  "speech-new-2": [by("Profiles in Courage", "John F. Kennedy")],
+  "poem-new-1": [from("Letters to a Young Poet", "Rainer Maria Rilke")],
+  "poem-new-3": [from("The Sun and Her Flowers", "Rupi Kaur"), by("Milk and Honey", "Rupi Kaur")],
+  "poem-new-4": [by("On Earth We're Briefly Gorgeous", "Ocean Vuong")],
+  "poem-new-5": [from("Leaves of Grass", "Walt Whitman")],
+  "poem-new-9": [from("Ariel", "Sylvia Plath"), by("The Bell Jar", "Sylvia Plath")],
+  "poem-new-10": [from("The Hill We Climb", "Amanda Gorman")],
+  "essay-new-3": [from("Notes of a Native Son", "James Baldwin")],
+  "essay-new-4": [from("Against Interpretation", "Susan Sontag")],
+  "essay-new-5": [from("This Is Water", "David Foster Wallace")],
+  "speech-new-6": [from("This Is Water", "David Foster Wallace")],
+  "essay-new-6": [from("Slouching Towards Bethlehem", "Joan Didion")],
+  "essay-new-7": [from("Men Explain Things to Me", "Rebecca Solnit")],
+  "essay-new-9": [from("The Writing Life", "Annie Dillard")],
+  "essay-new-10": [from("Hunger: A Memoir of (My) Body", "Roxane Gay")],
+  "interview-new-7": [from("Catching the Big Fish", "David Lynch")],
+  "q_1783655025864": [from("The Power of Myth", "Joseph Campbell")],
 };
 
 // ── Popular authors ───────────────────────────────────────────────────────────
@@ -227,6 +255,24 @@ const BY_AUTHOR: Record<string, Entry[]> = {
   "Pema Chödrön": byAll("Pema Chödrön", "When Things Fall Apart"),
   "Adam Grant": byAll("Adam Grant", "Think Again", "Originals", "Give and Take"),
   "Ngũgĩ wa Thiong'o": byAll("Ngugi wa Thiong'o", "Decolonising the Mind"),
+  // From the Top Quotes list in /control (Dec 2026).
+  "Toni Morrison": byAll("Toni Morrison", "Beloved", "The Bluest Eye", "The Source of Self-Regard"),
+  "Buckminster Fuller": byAll("Buckminster Fuller", "Operating Manual for Spaceship Earth"),
+  "Ursula K. Le Guin": byAll("Ursula K. Le Guin", "A Wizard of Earthsea", "The Left Hand of Darkness", "The Wave in the Mind"),
+  "Octavia Butler": byAll("Octavia Butler", "Parable of the Sower", "Kindred", "Parable of the Talents"),
+  "Annie Dillard": byAll("Annie Dillard", "Pilgrim at Tinker Creek", "The Writing Life"),
+  "Edsger W. Dijkstra": byAll("Edsger W. Dijkstra", "A Discipline of Programming"),
+  "Galileo Galilei": [by("Discoveries and Opinions of Galileo", "Galileo Galilei"), about("Galileo's Daughter", "Dava Sobel")],
+  "Louise Bourgeois": byAll("Louise Bourgeois", "Destruction of the Father / Reconstruction of the Father"),
+  "Kendrick Lamar": [about("The Butterfly Effect: How Kendrick Lamar Ignited the Soul of Black America", "Marcus J. Moore")],
+  "Henry Ford": byAll("Henry Ford", "My Life and Work"),
+  "Jean-Michel Basquiat": [about("Basquiat: A Quick Killing in Art", "Phoebe Hoban")],
+  "Gautama Buddha": [related("The Dhammapada", "Eknath Easwaran")],
+  "Gabriel García Márquez": byAll("Gabriel García Márquez", "One Hundred Years of Solitude", "Love in the Time of Cholera"),
+  "Maya Angelou": byAll("Maya Angelou", "I Know Why the Caged Bird Sings"),
+  "James Baldwin": byAll("James Baldwin", "The Fire Next Time", "Notes of a Native Son"),
+  "Anthony Bourdain": byAll("Anthony Bourdain", "Kitchen Confidential", "No Reservations"),
+  "Patti Smith": byAll("Patti Smith", "Just Kids"),
   "Paul Graham": byAll("Paul Graham", "Hackers and Painters"),
 };
 
@@ -236,11 +282,13 @@ const norm = (s: string) =>
     .replace(/['’]/g, "").replace(/[^a-z0-9]+/g, " ").trim();
 
 const AUTHORS = new Map(Object.entries(BY_AUTHOR).map(([name, books]) => [norm(name), books]));
+// Same person, spelled differently on some quotes.
+AUTHORS.set(norm("Richard P. Feynman"), BY_AUTHOR["Richard Feynman"]);
 
 // Sources like "Letter to…" or "As quoted in…" can mention a title without the
 // quote being from that book. A real source also names its book early on;
 // titles further in tend to be citations or commentary.
-const NOT_THE_BOOK = /\b(letters?|quot(ed|ing)|reviews?|interview|speech|about|attributed|preface to)\b/i;
+const NOT_THE_BOOK = /\b(letters?|quot(ed|ing)|reviews?|interview|speech|about|biography of|attributed|preface to)\b/i;
 const NAMED_WITHIN = 60;
 
 function namedInSource(books: Entry[], source: string | undefined): Entry | undefined {
@@ -256,24 +304,34 @@ function namedInSource(books: Entry[], source: string | undefined): Entry | unde
   return best;
 }
 
+// "book" is also the default type, so skip sources that clearly aren't a title.
+const NOT_A_TITLE = /youtube|https?:|\bTED\b|\b(p|pp|ch|vol)\.|\bchapter\b/i;
+
+function sourceAsBook(quote: BookQuote): Entry | undefined {
+  const source = quote.source?.trim();
+  if (quote.sourceType !== "book" || !source || source.length > 80) return undefined;
+  if (NOT_THE_BOOK.test(source) || NOT_A_TITLE.test(source)) return undefined;
+  return from(source, quote.author);
+}
+
 function amazonInUrl(title: string, author: string): string {
   const params = new URLSearchParams({ k: `${title} ${author}`, i: "stripbooks", tag: AMAZON_IN_TAG });
   return `https://www.amazon.in/s?${params}`;
 }
 
-function pick(quote: Pick<Quote, "id" | "author" | "source">): Entry[] {
+function pick(quote: BookQuote): Entry[] {
   const flagship = BY_ID[quote.id];
   if (flagship) return flagship;
 
-  const books = AUTHORS.get(norm(quote.author));
-  if (!books) return [];
-  const source = namedInSource(books, quote.source);
+  const books = AUTHORS.get(norm(quote.author)) ?? [];
+  const named = namedInSource(books, quote.source);
+  const source = named ? from(named[0], named[1]) : sourceAsBook(quote);
   if (!source) return books.slice(0, 1);
-  const other = books.find((b) => b !== source);
-  return [from(source[0], source[1]), ...(other ? [other] : [])];
+  const other = books.find((b) => norm(b[0]) !== norm(source[0]));
+  return [source, ...(other ? [other] : [])];
 }
 
-export function booksForQuote(quote: Pick<Quote, "id" | "author" | "source">): QuoteBook[] {
+export function booksForQuote(quote: BookQuote): QuoteBook[] {
   return pick(quote).slice(0, MAX_BOOKS).map(([title, author, kind]) => ({
     title, author, kind, url: amazonInUrl(title, author),
   }));
