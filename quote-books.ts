@@ -13,6 +13,7 @@
  * so write them the way the book is sold.
  */
 import type { Quote, QuoteBook } from "./src/types.ts";
+import { BOOK_COVERS } from "./book-covers.ts";
 
 /** Amazon Associates India tracking ID. */
 const AMAZON_IN_TAG = "wwwarchitec00-21";
@@ -319,6 +320,12 @@ function amazonInUrl(title: string, author: string): string {
   return `https://www.amazon.in/s?${params}`;
 }
 
+/** Cover from Open Library, or undefined when we have none on file. */
+function coverUrl(title: string, author: string): string | undefined {
+  const id = BOOK_COVERS[`${title}|${author}`];
+  return id ? `https://covers.openlibrary.org/b/id/${id}-M.jpg` : undefined;
+}
+
 function pick(quote: BookQuote): Entry[] {
   const flagship = BY_ID[quote.id];
   if (flagship) return flagship;
@@ -333,6 +340,6 @@ function pick(quote: BookQuote): Entry[] {
 
 export function booksForQuote(quote: BookQuote): QuoteBook[] {
   return pick(quote).slice(0, MAX_BOOKS).map(([title, author, kind]) => ({
-    title, author, kind, url: amazonInUrl(title, author),
+    title, author, kind, url: amazonInUrl(title, author), coverUrl: coverUrl(title, author),
   }));
 }

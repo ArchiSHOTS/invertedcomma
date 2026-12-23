@@ -11,6 +11,7 @@ export interface QuoteBook {
   /** How the book relates to the quote; "basis" = the film was based on it. */
   kind: "source" | "by" | "about" | "basis" | "related";
   url: string;
+  coverUrl?: string;
 }
 
 export interface VideoTimestamp {

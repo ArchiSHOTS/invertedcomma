@@ -1,3 +1,4 @@
+import { useState } from "react";
 import { BookOpen, ExternalLink } from "lucide-react";
 import type { QuoteBook } from "../types";
 
@@ -22,20 +23,39 @@ function trackClick(book: QuoteBook) {
   });
 }
 
+/** Decorative: the title is right next to it. Falls back to an icon. */
+function BookCover({ url }: { url?: string }) {
+  const [failed, setFailed] = useState(false);
+  return (
+    <div
+      className="w-14 h-20 rounded-md flex-shrink-0 flex items-center justify-center overflow-hidden"
+      style={{ background: `${BRAND}18` }}
+      aria-hidden="true"
+    >
+      {url && !failed ? (
+        <img
+          src={url}
+          alt=""
+          loading="lazy"
+          referrerPolicy="no-referrer"
+          className="w-full h-full object-contain"
+          onError={() => setFailed(true)}
+        />
+      ) : (
+        <BookOpen className="w-5 h-5" style={{ color: BRAND }} />
+      )}
+    </div>
+  );
+}
+
 /** Books for a quote, linking to Amazon.in with our affiliate tag. */
 export default function QuoteBooks({ books, quoteAuthor }: { books: QuoteBook[]; quoteAuthor: string }) {
   return (
     <section aria-label="Books" className="rounded-2xl border border-stone-200 bg-white overflow-hidden">
       <ul className="divide-y divide-stone-100">
         {books.map((book) => (
-          <li key={book.title} className="flex items-center gap-4 p-4 sm:px-5">
-            <div
-              className="w-9 h-12 rounded-md flex-shrink-0 flex items-center justify-center"
-              style={{ background: `${BRAND}18` }}
-              aria-hidden="true"
-            >
-              <BookOpen className="w-4 h-4" style={{ color: BRAND }} />
-            </div>
+          <li key={book.url} className="flex items-center gap-4 p-4 sm:px-5">
+            <BookCover url={book.coverUrl} />
             <div className="flex-1 min-w-0">
               <p className="text-[11px] text-stone-500">{label(book, quoteAuthor)}</p>
               <p className="font-serif font-semibold text-sm sm:text-base text-stone-900 leading-tight">{book.title}</p>
@@ -57,6 +77,14 @@ export default function QuoteBooks({ books, quoteAuthor }: { books: QuoteBook[];
       </ul>
       <p className="px-4 sm:px-5 py-2.5 border-t border-stone-100 bg-stone-50 text-[11px] text-stone-500">
         Affiliate links. As an Amazon Associate we earn from qualifying purchases.
+        {books.some((b) => b.coverUrl) && (
+          <>
+            {" "}Covers from{" "}
+            <a href="https://openlibrary.org" target="_blank" rel="noopener noreferrer" className="underline hover:text-stone-700">
+              Open Library
+            </a>.
+          </>
+        )}
       </p>
     </section>
   );
