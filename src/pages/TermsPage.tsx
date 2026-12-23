@@ -40,7 +40,7 @@ export default function TermsPage() {
             </section>
             <section>
               <h2 className="font-semibold text-stone-900 mb-2">5. Affiliate links and advertising</h2>
-              <p>Some links on this site are affiliate links. We may earn a commission at no extra cost to you. Sponsored content and advertising are clearly labelled.</p>
+              <p>Some links on this site are affiliate links. We may earn a commission at no extra cost to you. As an Amazon Associate we earn from qualifying purchases. Sponsored content and advertising are clearly labelled.</p>
             </section>
             <section>
               <h2 className="font-semibold text-stone-900 mb-2">6. Limitation of liability</h2>

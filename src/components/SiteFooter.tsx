@@ -185,7 +185,8 @@ export default function SiteFooter() {
           <div className="space-y-2 text-xs text-stone-500 leading-relaxed">
             <p>
               Some links on this site are affiliate links. We may earn a small
-              commission at no extra cost to you.
+              commission at no extra cost to you. As an Amazon Associate we
+              earn from qualifying purchases.
             </p>
             <p>
               This site contains advertising. Sponsored content is clearly

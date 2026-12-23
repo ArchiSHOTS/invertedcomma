@@ -4,6 +4,15 @@ export interface RelatedBook {
   coverHint?: string;
 }
 
+/** A book shown on a quote page, with its affiliate link (see quote-books.ts). */
+export interface QuoteBook {
+  title: string;
+  author: string;
+  /** How the book relates to the quote; "basis" = the film was based on it. */
+  kind: "source" | "by" | "about" | "basis" | "related";
+  url: string;
+}
+
 export interface VideoTimestamp {
   youtubeId: string;       // e.g. "dQw4w9WgXcQ"
   startSeconds: number;    // seek to this time

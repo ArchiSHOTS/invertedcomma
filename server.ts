@@ -108,6 +108,7 @@ import {
   buildTagsIndex,
   type QuotesQueryParams,
 } from "./published-snapshot.ts";
+import { booksForQuote } from "./quote-books.ts";
 import { getEgressMetrics, recordEndpointDbRead } from "./egress-metrics.ts";
 import { purgeQuotes, quoteCacheTag } from "./cdn-purge.ts";
 import { ogAssetPath } from "./og-asset-path.ts";
@@ -2051,7 +2052,7 @@ app.get("/api/quotes/:slugOrId", async (req, res) => {
     console.warn("[ads] lookup failed:", e?.message);
   }
 
-  res.json({ quote, sponsorAd });
+  res.json({ quote, sponsorAd, books: booksForQuote(quote) });
 });
 
 // ── Newsletter ────────────────────────────────────────────────────────────────
