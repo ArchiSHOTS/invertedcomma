@@ -164,13 +164,31 @@ async function discoverAuthors(
   return authors;
 }
 
-function extractRawQuotes(wikitext: string): { raw: string; sourceRaw: string }[] {
+// Topic pages ("Philosopher", "Artist") sit in the same categories as people, but
+// every quote on them is by someone else. A person's page carries a birth/death
+// (or "Living people") category. People without one are skipped too, unless they
+// are in the curated AUTHORS list.
+const PERSON_CATEGORY = /\[\[\s*Category\s*:[^\]]*\b(births|deaths|living people)\b/i;
+const CURATED = new Set(AUTHORS.map(([page]) => page));
+export function isPersonPage(page: string, wikitext: string): boolean {
+  return CURATED.has(page) || PERSON_CATEGORY.test(wikitext);
+}
+
+export function extractRawQuotes(wikitext: string): { raw: string; sourceRaw: string }[] {
   const out: { raw: string; sourceRaw: string }[] = [];
-  let skip = false;
+  // Level of the skipped section we're inside (0 = none). A skipped section stays
+  // skipped through its subheadings: "Quotes about Newton" is often split into
+  // "=== A–F ===" etc., and those quotes are by other people.
+  let skipLevel = 0;
   for (const line of wikitext.split("\n")) {
     const heading = line.match(/^(={2,})\s*(.+?)\s*\1\s*$/);
-    if (heading) { skip = SKIP_SECTION.test(heading[2]); continue; }
-    if (skip) continue;
+    if (heading) {
+      const level = heading[1].length;
+      if (skipLevel && level > skipLevel) continue;
+      skipLevel = SKIP_SECTION.test(heading[2]) ? level : 0;
+      continue;
+    }
+    if (skipLevel) continue;
     if (/^\*\*+/.test(line)) {
       if (out.length && !out[out.length - 1].sourceRaw) out[out.length - 1].sourceRaw = line.replace(/^\*+/, "").trim();
       continue;
@@ -322,7 +340,7 @@ export async function importWikiquote(opts: ImportOptions = {}): Promise<number>
       if (total >= targetCount) break;
       let wt: string | null = null;
       try { wt = await fetchWikitext(page); } catch { wt = null; }
-      if (wt) {
+      if (wt && isPersonPage(page, wt)) {
         const raw = extractRawQuotes(wt);
         const sourceUrl = `https://en.wikiquote.org/wiki/${page.replace(/ /g, "_")}`;
         let kept = 0;
