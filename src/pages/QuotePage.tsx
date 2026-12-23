@@ -43,7 +43,7 @@ function updateMeta(name: string, content: string) {
 
 function amazonUrl(title: string, author: string, region: "com" | "in") {
   const q = encodeURIComponent(`${title} ${author}`);
-  const tag = region === "com" ? "invertedcomma-20" : "invertedcomma-21";
+  const tag = region === "com" ? "invertedcomma-20" : "wwwarchitec00-21";
   return `https://www.amazon.${region}/s?k=${q}&tag=${tag}`;
 }
 
