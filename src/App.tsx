@@ -28,6 +28,7 @@ import UnsubscribePage from "./pages/UnsubscribePage";
 import AboutPage from "./pages/AboutPage";
 import TermsPage from "./pages/TermsPage";
 import PrivacyPage from "./pages/PrivacyPage";
+import NotFoundPage from "./pages/NotFoundPage";
 import { UserProvider, useUser } from "./context/UserContext";
 import CookieConsent from "./components/CookieConsent";
 
@@ -121,7 +122,7 @@ export default function App() {
           <Route path="/about"   element={<AboutPage />} />
           <Route path="/terms"   element={<TermsPage />} />
           <Route path="/privacy" element={<PrivacyPage />} />
-          <Route path="*" element={<HomePage />} />
+          <Route path="*" element={<NotFoundPage />} />
         </Routes>
         <CookieConsent />
       </BrowserRouter>

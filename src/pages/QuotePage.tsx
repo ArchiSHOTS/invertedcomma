@@ -14,6 +14,8 @@ import SiteFooter from "../components/SiteFooter";
 import ShareCardModal from "../components/ShareCardModal";
 import SEO from "../components/SEO";
 import QuoteBooks from "../components/QuoteBooks";
+import NotFoundPage from "./NotFoundPage";
+import { initialQuote } from "../lib/initialData";
 
 const BRAND = "#3D5A3E";
 
@@ -142,7 +144,8 @@ export default function QuotePage() {
   const { user, isLoggedIn, updateUser } = useUser();
   const anatomyIds = useAnatomyIds();
 
-  const [quote, setQuote] = useState<Quote | null>(null);
+  const [quote, setQuote] = useState<Quote | null>(() => initialQuote(slug));
+  const [loadError, setLoadError] = useState<"missing" | "failed" | null>(null);
   const [sponsorAd, setSponsorAd] = useState<SponsorAd | null>(null);
   const [books, setBooks] = useState<QuoteBook[]>([]);
   const [comments, setComments] = useState<Comment[]>([]);
@@ -191,39 +194,50 @@ export default function QuotePage() {
     let cancelled = false;
     // Always load from the DB-backed API (seed quotes were migrated into the DB),
     // so admin edits are reflected here.
+    const show = (q: Quote) => {
+      setQuote(q);
+      setLocalLikes(q.likes ?? 0);
+      document.title = `"${q.text.slice(0, 60)}…" — ${q.author} — Deep Dive with Inverted Comma`;
+      updateMeta("description", `${q.text} — ${q.author}`);
+      updateMeta("og:title", `"${q.text.slice(0, 80)}" — ${q.author} — Deep Dive with Inverted Comma`);
+      updateMeta("og:description", q.context || q.text);
+      updateMeta("og:url", window.location.href);
+
+      const savedLocal: string[] = JSON.parse(localStorage.getItem("ic_saved_ids") || "[]");
+      setIsBookmarked(savedLocal.includes(q.id));
+    };
+    // Related quotes from the same category (DB-backed API).
+    const loadRelated = (q: Quote) => {
+      if (!q.category) return;
+      fetch(`/api/quotes?category=${encodeURIComponent(q.category)}&limit=8`)
+        .then((r) => r.json())
+        .then((rd) => {
+          if (cancelled) return;
+          setRelatedQuotes(((rd.quotes || []) as Quote[])
+            .filter((x) => x.id !== q.id && x.slug !== q.slug)
+            .slice(0, 4));
+        })
+        .catch(() => {});
+    };
+
+    // The server embeds the quote in the page, so it shows at once and still
+    // shows when the request below fails (robots.txt keeps crawlers off it).
+    const embedded = initialQuote(slug);
+    setLoadError(null);
+    if (embedded) { show(embedded); loadRelated(embedded); }
+
     fetch(`/api/quotes/${slug}`)
-      .then((r) => r.json())
-      .then((d) => {
+      .then(async (r) => {
+        if (r.status === 404) { if (!cancelled) setLoadError("missing"); return; }
+        if (!r.ok) throw new Error(`Failed to load quote (${r.status})`);
+        const d = await r.json();
         if (cancelled) return;
-        if (!d.quote) { navigate("/", { replace: true }); return; }
-        const q: Quote = d.quote;
-        setQuote(q);
+        show(d.quote);
         setSponsorAd(d.sponsorAd ?? null);
         setBooks(d.books ?? []);
-        setLocalLikes(q.likes ?? 0);
-        document.title = `"${q.text.slice(0, 60)}…" — ${q.author} — Deep Dive with Inverted Comma`;
-        updateMeta("description", `${q.text} — ${q.author}`);
-        updateMeta("og:title", `"${q.text.slice(0, 80)}" — ${q.author} — Deep Dive with Inverted Comma`);
-        updateMeta("og:description", q.context || q.text);
-        updateMeta("og:url", window.location.href);
-
-        const savedLocal: string[] = JSON.parse(localStorage.getItem("ic_saved_ids") || "[]");
-        setIsBookmarked(savedLocal.includes(q.id));
-
-        // Related quotes from the same category (DB-backed API).
-        if (q.category) {
-          fetch(`/api/quotes?category=${encodeURIComponent(q.category)}&limit=8`)
-            .then((r) => r.json())
-            .then((rd) => {
-              if (cancelled) return;
-              setRelatedQuotes(((rd.quotes || []) as Quote[])
-                .filter((x) => x.id !== q.id && x.slug !== q.slug)
-                .slice(0, 4));
-            })
-            .catch(() => {});
-        }
+        if (!embedded) loadRelated(d.quote);
       })
-      .catch(() => { if (!cancelled) navigate("/", { replace: true }); });
+      .catch(() => { if (!cancelled && !embedded) setLoadError("failed"); });
     return () => { cancelled = true; };
   }, [slug]);
 
@@ -465,6 +479,13 @@ export default function QuotePage() {
     setLocalLikes(c => c + (next ? 1 : -1));
     if (next) { setLikeAnimating(true); setTimeout(() => setLikeAnimating(false), 600); }
   };
+
+  if (loadError === "missing") {
+    return <NotFoundPage title="Quote not found" message="This quote doesn't exist, or it has been removed." />;
+  }
+  if (loadError === "failed") {
+    return <NotFoundPage title="Couldn't load this quote" message="Please check your connection and reload the page." />;
+  }
 
   // ── Loading ───────────────────────────────────────────────────────────────
   if (!quote) {
