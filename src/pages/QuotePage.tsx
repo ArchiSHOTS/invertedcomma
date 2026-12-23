@@ -4,15 +4,16 @@ import { motion, AnimatePresence } from "motion/react";
 import {
   ArrowLeft, Heart, Bookmark, Share2, MessageSquare,
   BookOpen, Sparkles, Send, Shield, ExternalLink,
-  Bot, Globe, ShoppingCart, RefreshCw, FileSearch,
+  Bot, Globe, RefreshCw, FileSearch,
 } from "lucide-react";
-import { Quote, Comment, SponsorAd } from "../types";
+import { Quote, QuoteBook, Comment, SponsorAd } from "../types";
 import { useUser } from "../context/UserContext";
 import { useAnatomyIds } from "../hooks/useAnatomyIds";
 import SiteHeader from "../components/SiteHeader";
 import SiteFooter from "../components/SiteFooter";
 import ShareCardModal from "../components/ShareCardModal";
 import SEO from "../components/SEO";
+import QuoteBooks from "../components/QuoteBooks";
 
 const BRAND = "#3D5A3E";
 
@@ -39,12 +40,6 @@ function updateMeta(name: string, content: string) {
     document.head.appendChild(el);
   }
   el.content = content;
-}
-
-function amazonUrl(title: string, author: string, region: "com" | "in") {
-  const q = encodeURIComponent(`${title} ${author}`);
-  const tag = region === "com" ? "invertedcomma-20" : "wwwarchitec00-21";
-  return `https://www.amazon.${region}/s?k=${q}&tag=${tag}`;
 }
 
 function authorHref(name: string) {
@@ -149,6 +144,7 @@ export default function QuotePage() {
 
   const [quote, setQuote] = useState<Quote | null>(null);
   const [sponsorAd, setSponsorAd] = useState<SponsorAd | null>(null);
+  const [books, setBooks] = useState<QuoteBook[]>([]);
   const [comments, setComments] = useState<Comment[]>([]);
   const [aiCounterpoint, setAiCounterpoint] = useState<string | null>(null);
   const [aiSources, setAiSources] = useState<{ title: string; url: string }[]>([]);
@@ -203,6 +199,7 @@ export default function QuotePage() {
         const q: Quote = d.quote;
         setQuote(q);
         setSponsorAd(d.sponsorAd ?? null);
+        setBooks(d.books ?? []);
         setLocalLikes(q.likes ?? 0);
         document.title = `"${q.text.slice(0, 60)}…" — ${q.author} — Deep Dive with Inverted Comma`;
         updateMeta("description", `${q.text} — ${q.author}`);
@@ -645,6 +642,12 @@ export default function QuotePage() {
           </div>
         )}
 
+        {books.length > 0 && (
+          <div className="max-w-3xl mx-auto w-full px-4 sm:px-6 pt-6">
+            <QuoteBooks books={books} quoteAuthor={quote.author} />
+          </div>
+        )}
+
         {/* ── Sticky tab bar ─────────────────────────────────────────── */}
         <div
           ref={tabBarRef}
@@ -961,41 +964,6 @@ export default function QuotePage() {
                       </div>
                     )}
                   </section>
-
-                  {/* Further Reading & Resources */}
-                  {quote.relatedBooks && quote.relatedBooks.length > 0 && (
-                    <section className="space-y-4">
-                      <h2 className="text-[10px] font-bold uppercase tracking-[0.2em] text-stone-400">
-                        Further reading &amp; resources
-                      </h2>
-
-                      <div className="space-y-3">
-                        {quote.relatedBooks.map((book) => (
-                          <div key={book.title} className="flex items-start gap-4 p-4 bg-white rounded-2xl border border-stone-200">
-                            <div className="w-9 h-12 rounded-md flex-shrink-0 flex items-center justify-center" style={{ background: `${BRAND}18` }}>
-                              <BookOpen className="w-4 h-4" style={{ color: BRAND }} />
-                            </div>
-                            <div className="flex-1 min-w-0">
-                              <p className="font-serif font-semibold text-sm text-stone-800 leading-tight mb-0.5">{book.title}</p>
-                              <p className="text-[11px] text-stone-400 mb-2">{book.author}</p>
-                              <div className="flex flex-wrap gap-1.5">
-                                <a href={amazonUrl(book.title, book.author, "com")} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-orange-50 hover:bg-orange-100 text-[10px] text-orange-600 transition-colors">
-                                  <ShoppingCart className="w-2.5 h-2.5" /> Amazon.com
-                                </a>
-                                <a href={amazonUrl(book.title, book.author, "in")} target="_blank" rel="noopener noreferrer" className="inline-flex items-center gap-1 h-6 px-2.5 rounded-full bg-orange-50 hover:bg-orange-100 text-[10px] text-orange-600 transition-colors">
-                                  <ShoppingCart className="w-2.5 h-2.5" /> Amazon.in
-                                </a>
-                              </div>
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-
-                      <p className="text-[9px] text-stone-400 font-mono">
-                        Amazon links may contain affiliate tags.
-                      </p>
-                    </section>
-                  )}
 
                   {/* House "advertise with us" pitch — only when no paid ad is
                       running, since that one renders above the tabs. */}
