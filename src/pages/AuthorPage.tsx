@@ -10,12 +10,14 @@ import ShareCardModal from "../components/ShareCardModal";
 import { useBookmarks } from "../hooks/useBookmarks";
 import { useCollections } from "../hooks/useCollections";
 import SEO from "../components/SEO";
+import { initialAuthor } from "../lib/initialData";
 
 export default function AuthorPage() {
   const { slug } = useParams<{ slug: string }>();
-  const [author, setAuthor] = useState<AuthorProfile | null>(null);
-  const [quotes, setQuotes] = useState<Quote[]>([]);
-  const [loading, setLoading] = useState(true);
+  // The server embeds the author in the page (see src/lib/initialData.ts).
+  const [author, setAuthor] = useState<AuthorProfile | null>(() => initialAuthor(slug)?.profile ?? null);
+  const [quotes, setQuotes] = useState<Quote[]>(() => initialAuthor(slug)?.quotes ?? []);
+  const [loading, setLoading] = useState(() => !initialAuthor(slug));
   const [notFound, setNotFound] = useState(false);
   const [generating, setGenerating] = useState(false);
 
@@ -32,15 +34,18 @@ export default function AuthorPage() {
   // Load author + quotes
   useEffect(() => {
     if (!slug) return;
-    setLoading(true);
+    const embedded = initialAuthor(slug);
+    setNotFound(false);
+    if (!embedded) setLoading(true);
     fetch(`/api/author/${slug}`)
       .then(r => r.ok ? r.json() : null)
       .then(d => {
-        if (!d) { setNotFound(true); return; }
+        if (!d) { if (!embedded) setNotFound(true); return; }
         setAuthor(d.author);
         setQuotes(d.quotes || []);
         if (!d.author?.bio) setGenerating(true);
       })
+      .catch(() => { if (!embedded) setNotFound(true); })
       .finally(() => setLoading(false));
   }, [slug]);
 
@@ -83,7 +88,7 @@ export default function AuthorPage() {
   return (
     <>
     <SEO
-      title={displayName}
+      title={`${author?.name || displayName} — Quotes`}
       description={
         bioSnippet
           ? `${displayName} — ${bioSnippet}`

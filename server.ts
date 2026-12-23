@@ -102,12 +102,19 @@ import { importWikiquote, importStatus } from "./wikiquote.ts";
 import {
   getPublishedSnapshot,
   getPublishedTagsIndex,
+  getPublishedQuotesByAuthorSlug,
+  getPublishedQuotesByTag,
+  getTopAuthors,
+  authorSlug,
   resolvePublishedQuote,
   paginateQuotesList,
   normalizeDbRow,
   buildTagsIndex,
   type QuotesQueryParams,
 } from "./published-snapshot.ts";
+import {
+  escapeHtml, quotePageHtml, authorPageHtml, tagPageHtml, indexPageHtml, initialDataTag, PAGE_LIST_LIMIT,
+} from "./page-content.ts";
 import { booksForQuote } from "./quote-books.ts";
 import { getEgressMetrics, recordEndpointDbRead } from "./egress-metrics.ts";
 import { purgeQuotes, quoteCacheTag } from "./cdn-purge.ts";
@@ -974,10 +981,6 @@ async function runQuoteAudit(opts: { limit: number; sourceType?: string }) {
 }
 
 // ── Author AI generation ──────────────────────────────────────────────────────
-function authorSlug(name: string): string {
-  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-}
-
 async function generateAuthorProfile(name: string): Promise<any | null> {
   if (!aiReady()) return null;
   const prompt = `You are a biographical research assistant. Generate a concise but rich profile for the person: "${name}".
@@ -3365,12 +3368,6 @@ const SITE_NAME_META  = "Inverted Comma";
 const TWITTER_ID_META = "@invertedcomma";
 const DEFAULT_DESC_META = "Curating high-contrast quotes, counterpoints & conversations — from books, films, speeches and beyond.";
 
-function escapeHtml(str: string): string {
-  return String(str).replace(/[&<>"']/g, (c) => (
-    { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!
-  ));
-}
-
 // ── robots.txt + sitemap ─────────────────────────────────────────────────────
 // Both are built from the in-memory published snapshot, never from Neon, so a
 // crawler hammering these costs no database egress.
@@ -3427,7 +3424,7 @@ async function buildSitemaps(): Promise<Map<string, string>> {
   const authorSlugs = Array.from(new Set(quotes.map(q => authorSlug(q.author)))).filter(Boolean);
   files.set("/sitemap-authors.xml", urlSet(authorSlugs.map(s => `${SITE_URL}/author/${encodeURIComponent(s)}`)));
 
-  files.set("/sitemap-tags.xml", urlSet(tags.map(t => `${SITE_URL}/tag/${encodeURIComponent(t.name)}`)));
+  files.set("/sitemap-tags.xml", urlSet(tags.filter(t => t.count > 0).map(t => `${SITE_URL}/tag/${encodeURIComponent(t.name)}`)));
 
   const childPaths = [
     "/sitemap-pages.xml",
@@ -3472,6 +3469,19 @@ const AI_CRAWLERS = [
   "ImagesiftBot", "Omgilibot", "Timpibot", "YouBot",
 ];
 
+// Google obeys robots.txt for the data a page loads too, so the lists behind
+// the homepage, /explore and topic pages must be reachable. Quote and author
+// pages carry their data in the HTML instead: their endpoints count views and
+// can start AI generation, so crawlers stay out of them.
+const API_RULES = [
+  "Disallow: /api/",
+  "Allow: /api/og/",
+  "Allow: /api/quotes$",
+  "Allow: /api/quotes?",
+  "Allow: /api/quotes/facets",
+  "Allow: /api/tags$",
+];
+
 app.get("/robots.txt", (_req, res) => {
   res.type("text/plain");
   res.setHeader("Cache-Control", "public, max-age=86400");
@@ -3484,8 +3494,7 @@ app.get("/robots.txt", (_req, res) => {
     "Allow: /",
     "Disallow: /control",
     "Disallow: /me",
-    "Disallow: /api/",
-    "Allow: /api/og/",
+    ...API_RULES,
     "",
     "User-agent: *",
     "Allow: /",
@@ -3496,10 +3505,9 @@ app.get("/robots.txt", (_req, res) => {
     "Disallow: /auth/",
     "Disallow: /unsubscribe",
     "",
-    "# JSON endpoints waste crawl budget, but /api/og/* must stay reachable —",
-    "# social crawlers fetch preview images from there. The longer Allow wins.",
-    "Disallow: /api/",
-    "Allow: /api/og/",
+    "# Most JSON endpoints waste crawl budget. Preview images and the public",
+    "# quote lists that pages load must stay reachable. The longer Allow wins.",
+    ...API_RULES,
     "",
     `Sitemap: ${SITE_URL}/sitemap.xml`,
     "",
@@ -3543,9 +3551,16 @@ function renderMetaTagsHtml({ title, description, image, url, type = "website", 
 
 // Strips the <title> the static shell ships with and inserts our tags right
 // before </head> so they win over (and don't duplicate) the static defaults.
+// Replacements are functions because quote text may contain "$&"-style patterns.
 function injectMetaTags(html: string, meta: MetaTags): string {
   const withoutTitle = html.replace(/<title>[^<]*<\/title>/, "");
-  return withoutTitle.replace("</head>", `${renderMetaTagsHtml(meta)}\n  </head>`);
+  return withoutTitle.replace("</head>", () => `${renderMetaTagsHtml(meta)}\n  </head>`);
+}
+
+// Puts readable content (and optional JSON for React's first render) in the shell.
+function injectContent(html: string, content: string, initialData?: unknown): string {
+  return html.replace('<div id="root"></div>', () =>
+    `<div id="root">${content}</div>${initialData ? `\n    ${initialDataTag(initialData)}` : ""}`);
 }
 
 // Registers routes that serve the SPA shell with route-specific OG/Twitter
@@ -3564,7 +3579,9 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
       res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
       res.setHeader("Cache-Tag", quoteCacheTag(quote.slug));
       const shortText = quote.text.length > 120 ? quote.text.slice(0, 118) + "…" : quote.text;
-      const html = await renderShell(req.originalUrl);
+      const moreByAuthor = (await getPublishedQuotesByAuthorSlug(authorSlug(quote.author)))
+        .filter((q) => q.id !== quote.id).slice(0, 6);
+      const html = injectContent(await renderShell(req.originalUrl), quotePageHtml(quote, moreByAuthor), { quote });
       res.send(injectMetaTags(html, {
         title: `"${shortText}" — ${quote.author} — Deep Dive with ${SITE_NAME_META}`,
         description: quote.context || quote.text,
@@ -3577,29 +3594,32 @@ function registerSocialMetaRoutes(renderShell: (url: string) => Promise<string>)
 
   app.get("/author/:slug", async (req, res, next) => {
     try {
-      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
       const slug   = req.params.slug;
-      const author = await getAuthorBySlug(slug);
-      const all    = await getPublishedSnapshot();
-      const quoteCount = all.filter((q) =>
-        (q.author || "").toLowerCase().replace(/[^a-z0-9]+/g, "-") === slug
-      ).length;
-      const name = author?.name || slug.replace(/-/g, " ").replace(/\b\w/g, (c: string) => c.toUpperCase());
-      const html = await renderShell(req.originalUrl);
+      const [author, quotes] = await Promise.all([getAuthorBySlug(slug), getPublishedQuotesByAuthorSlug(slug)]);
+      if (!author && !quotes.length) return next();
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
+      const quoteCount = quotes.length;
+      const name = author?.name || quotes[0].author;
+      const html = injectContent(await renderShell(req.originalUrl), authorPageHtml(name, author, quotes), {
+        author: { slug, profile: author ?? { id: slug, slug, name, bio: "" }, quotes: quotes.slice(0, PAGE_LIST_LIMIT) },
+      });
       res.send(injectMetaTags(html, {
         title: `${name} — Quotes — ${SITE_NAME_META}`,
         description: author?.bio || `Explore ${quoteCount} quote${quoteCount === 1 ? "" : "s"} from ${name} on Inverted Comma.`,
         image: `${SITE_URL}/api/og/author/${slug}`,
         url: `${SITE_URL}/author/${slug}`,
+        noindex: !quoteCount,
       }));
     } catch (err) { next(err); }
   });
 
   app.get("/tag/:tag", async (req, res, next) => {
     try {
-      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
       const tag = decodeURIComponent(req.params.tag);
-      const html = await renderShell(req.originalUrl);
+      const quotes = await getPublishedQuotesByTag(tag);
+      if (!quotes.length) return next();
+      res.setHeader("Cache-Control", PUBLIC_HTML_CACHE);
+      const html = injectContent(await renderShell(req.originalUrl), tagPageHtml(tag, quotes));
       res.send(injectMetaTags(html, {
         title: `#${tag} — ${SITE_NAME_META}`,
         description: `Browse, read and deep dive into quotes about ${tag} on Inverted Comma.`,
@@ -3972,13 +3992,40 @@ if (!IS_WORKER) {
   });
 }
 
+// Pages in src/App.tsx that have no server route of their own. Any other path
+// that gets this far (an unknown page, quote, author, tag or user) is a 404.
+const APP_PAGES = new Set([
+  "/", "/explore", "/control", "/me", "/unsubscribe", "/about", "/terms", "/privacy",
+  "/auth/login", "/auth/signup", "/auth/forgot-password", "/auth/verify",
+]);
+
+// Links into every section, built once per snapshot.
+const indexContentCache = new WeakMap<object, string>();
+async function indexContent(): Promise<string> {
+  const all = await getPublishedSnapshot();
+  let html = indexContentCache.get(all);
+  if (!html) {
+    const tags = (await getPublishedTagsIndex()).filter((t) => t.count > 0).slice(0, 60);
+    html = indexPageHtml("Quotes worth thinking about", DEFAULT_DESC_META, tags, await getTopAuthors(60), all.slice(0, 24));
+    indexContentCache.set(all, html);
+  }
+  return html;
+}
+
 function registerShellCatchAll(renderShell: (url: string) => Promise<string>) {
-  app.get("*", async (req, res) => {
-    const html = await renderShell(req.originalUrl);
-    res.send(injectMetaTags(html, {
-      title: `${SITE_NAME_META} — Curated Quotes & Dialectics`,
-      url: `${SITE_URL}${req.path}`,
-    }));
+  app.get("*", async (req, res, next) => {
+    try {
+      const page = req.path.replace(/(.)\/+$/, "$1");
+      const found = APP_PAGES.has(page);
+      let html = await renderShell(req.originalUrl);
+      if (page === "/" || page === "/explore") html = injectContent(html, await indexContent());
+      if (!found) res.status(404).setHeader("Cache-Control", "no-store");
+      res.send(injectMetaTags(html, {
+        title: found ? `${SITE_NAME_META} — Curated Quotes & Dialectics` : `Page not found — ${SITE_NAME_META}`,
+        url: `${SITE_URL}${page}`,
+        noindex: !found,
+      }));
+    } catch (err) { next(err); }
   });
 }
 

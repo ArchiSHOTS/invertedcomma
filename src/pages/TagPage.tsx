@@ -26,7 +26,7 @@ export default function TagPage() {
   const [isDiscussionOpen, setIsDiscussionOpen] = useState(false);
 
   const [page, setPage] = useState(1);
-  const { data, quotes: pagedQuotes } = useQuotesList({
+  const { data, quotes: pagedQuotes, loading } = useQuotesList({
     tag,
     page,
     limit: PAGE_SIZE,
@@ -75,7 +75,11 @@ export default function TagPage() {
           </h1>
         </div>
 
-        {taggedQuotesTotal === 0 ? (
+        {loading && !data ? (
+          <div className="flex justify-center py-24">
+            <div className="w-6 h-6 border-2 border-stone-300 border-t-stone-700 rounded-full animate-spin" />
+          </div>
+        ) : taggedQuotesTotal === 0 ? (
           <div className="text-center py-24 bg-white rounded-2xl border border-stone-200">
             <p className="font-serif italic text-stone-400 text-xl mb-2">No quotes yet for this tag.</p>
             <Link to="/" className="text-sm text-[#3D5A3E] hover:underline">Explore all quotes →</Link>

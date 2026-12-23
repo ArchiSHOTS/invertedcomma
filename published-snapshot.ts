@@ -196,6 +196,7 @@ export function setEmbeddedSnapshot(payload: any) {
   // the first request (10 ms budget).
   snapshot = null;
   loadFromDisk();
+  if (snapshot) quoteIndex((snapshot as SnapshotState).quotes);
 }
 
 function loadFromDisk(): boolean {
@@ -277,6 +278,49 @@ export async function ensurePublishedSnapshot(): Promise<SnapshotState> {
 
 export async function getPublishedSnapshot(): Promise<Quote[]> {
   return (await ensurePublishedSnapshot()).quotes;
+}
+
+export function authorSlug(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
+}
+
+interface QuoteIndex {
+  byAuthor: Map<string, Quote[]>; // key: author slug
+  byTag: Map<string, Quote[]>;    // key: lower-cased tag
+}
+
+// Grouped once per snapshot, so a page view doesn't walk all 7k+ quotes.
+const quoteIndexes = new WeakMap<Quote[], QuoteIndex>();
+function quoteIndex(quotes: Quote[]): QuoteIndex {
+  let index = quoteIndexes.get(quotes);
+  if (index) return index;
+  index = { byAuthor: new Map(), byTag: new Map() };
+  const add = (map: Map<string, Quote[]>, key: string, q: Quote) => {
+    const list = map.get(key);
+    if (list) list.push(q); else map.set(key, [q]);
+  };
+  for (const q of quotes) {
+    add(index.byAuthor, authorSlug(q.author || ""), q);
+    for (const tag of new Set(q.tags.map((t) => t.toLowerCase()))) add(index.byTag, tag, q);
+  }
+  quoteIndexes.set(quotes, index);
+  return index;
+}
+
+export async function getPublishedQuotesByAuthorSlug(slug: string): Promise<Quote[]> {
+  return quoteIndex(await getPublishedSnapshot()).byAuthor.get(slug) ?? [];
+}
+
+export async function getPublishedQuotesByTag(tag: string): Promise<Quote[]> {
+  return quoteIndex(await getPublishedSnapshot()).byTag.get(tag.toLowerCase()) ?? [];
+}
+
+/** Authors with the most published quotes. */
+export async function getTopAuthors(limit: number): Promise<{ name: string; count: number }[]> {
+  return [...quoteIndex(await getPublishedSnapshot()).byAuthor.values()]
+    .map((list) => ({ name: list[0].author, count: list.length }))
+    .sort((a, b) => b.count - a.count)
+    .slice(0, limit);
 }
 
 export async function getPublishedTagsIndex(): Promise<{ name: string; count: number }[]> {
