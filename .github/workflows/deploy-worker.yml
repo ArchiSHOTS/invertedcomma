@@ -70,6 +70,11 @@ jobs:
           key: og-${{ github.run_id }}
           restore-keys: og-
 
+      # One-time author fixes (each is applied once, then recorded in
+      # quote_corrections). Runs before the build so the snapshot has them.
+      - name: Apply quote corrections
+        run: node tools/apply-quote-corrections.mjs
+
       # Vite build + Node server bundle + snapshot export, then start the Node
       # server (applies DB migrations) to render every OG image.
       - name: Build
