@@ -3,7 +3,7 @@ import SiteHeader from "../components/SiteHeader";
 import SiteFooter from "../components/SiteFooter";
 import SEO from "../components/SEO";
 
-const UPDATED = "1 June 2025";
+const UPDATED = "26 December 2026";
 
 export default function PrivacyPage() {
   return (
@@ -32,11 +32,11 @@ export default function PrivacyPage() {
             </section>
             <section>
               <h2 className="font-semibold text-stone-900 mb-2">3. Cookies and local storage</h2>
-              <p>We use browser local storage to remember your session, saved quotes, and UI preferences. We do not use third-party tracking cookies. If you share a quote card, no data is sent to social platforms unless you explicitly choose to post it.</p>
+              <p>We use browser local storage to remember your session, saved quotes, and UI preferences. If you accept cookies, Google Analytics sets its own cookies to measure site traffic. If you decline, it is not loaded. You can change your choice at any time from the footer. If you share a quote card, no data is sent to social platforms unless you explicitly choose to post it.</p>
             </section>
             <section>
               <h2 className="font-semibold text-stone-900 mb-2">4. Analytics</h2>
-              <p>We may use privacy-respecting analytics (no personally identifiable information is collected). Aggregate data such as page views and popular quotes helps us improve the site.</p>
+              <p>We use Cloudflare Web Analytics to count visits. It sets no cookies and stores nothing in your browser. It tells us totals such as page views, the site a visitor came from, country and device type. If you accept cookies, we also use Google Analytics. We use both only to understand and improve the site.</p>
             </section>
             <section>
               <h2 className="font-semibold text-stone-900 mb-2">5. Affiliate and advertising partners</h2>

@@ -55,7 +55,7 @@ export default function CookieConsent() {
 
           <div className="flex-1 min-w-0">
             <p className="text-sm text-stone-700 leading-relaxed">
-              We use cookies to understand site traffic. Nothing is loaded unless you accept.
+              We use Google Analytics cookies to understand site traffic. They are only set if you accept.
             </p>
             <p className="text-[11px] text-stone-400 mt-1">
               See our <Link to="/privacy" className="underline hover:text-stone-600 transition-colors">privacy policy</Link>.

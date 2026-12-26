@@ -35,7 +35,7 @@ export function setConsent(value: "accepted" | "declined"): void {
 
 // Analytics stays off anywhere that isn't the live site, so local dev and
 // preview deploys never pollute the property.
-function isTrackableHost(): boolean {
+export function isTrackableHost(): boolean {
   const h = window.location.hostname;
   return h === "invertedcomma.com" || h === "www.invertedcomma.com";
 }
