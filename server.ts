@@ -147,16 +147,21 @@ app.use(helmet({
       // Google Analytics (gtag.js): script from googletagmanager, hits sent to
       // google-analytics — the regional subdomains (region1.google-analytics.com
       // etc.) are why those two entries are wildcarded.
-      scriptSrc:      ["'self'", "'unsafe-inline'", "https://accounts.google.com", "https://challenges.cloudflare.com", "https://www.googletagmanager.com"],
+      // Cloudflare Web Analytics: script from static.cloudflareinsights.com, hits
+      // sent to cloudflareinsights.com (src/lib/visitCount.ts).
+      scriptSrc:      ["'self'", "'unsafe-inline'", "https://accounts.google.com", "https://challenges.cloudflare.com", "https://www.googletagmanager.com", "https://static.cloudflareinsights.com"],
       styleSrc:       ["'self'", "'unsafe-inline'", "https://fonts.googleapis.com", "https://accounts.google.com"],
       fontSrc:        ["'self'", "https://fonts.gstatic.com", "data:"],
       imgSrc:         ["'self'", "data:", "https:"],
-      connectSrc:     ["'self'", "https://generativelanguage.googleapis.com", "https://accounts.google.com", "https://challenges.cloudflare.com", "https://www.googletagmanager.com", "https://www.google-analytics.com", "https://*.google-analytics.com", "https://*.analytics.google.com"],
+      connectSrc:     ["'self'", "https://generativelanguage.googleapis.com", "https://accounts.google.com", "https://challenges.cloudflare.com", "https://www.googletagmanager.com", "https://www.google-analytics.com", "https://*.google-analytics.com", "https://*.analytics.google.com", "https://cloudflareinsights.com"],
       frameSrc:       ["'self'", "https://accounts.google.com", "https://challenges.cloudflare.com"],
       objectSrc:      ["'none'"],
       upgradeInsecureRequests: [],
     },
   } : false, // relax CSP in dev so Vite HMR works
+  // Helmet's default (no-referrer) strips the Referer header, and Cloudflare Web
+  // Analytics rejects hits without one. Other sites see only our domain.
+  referrerPolicy: { policy: "strict-origin-when-cross-origin" },
   crossOriginEmbedderPolicy: false, // needed for @napi-rs/canvas
   // Google sign-in opens a popup that must postMessage the credential back via
   // window.opener — the default COOP "same-origin" severs that link (blank popup).
